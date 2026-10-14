@@ -46,10 +46,13 @@ DEFAULT_SHEET_URL = (
 )
 
 # api_key -> exact Google Sheets worksheet title.
-# order_volume and fm_order_volume are NOT listed: they share COMBINED_VOLUME_TAB.
+# LM and FM order volume each use their own tab.
 API_TAB_NAMES: dict[str, str] = {
+    "order_volume": "LM Order Volume D0",
+    "fm_order_volume": "FM Order Volume D0",
     "roster": "Roster D0",
     "backlog": "Backlog D0",
+    "backlog_d0": "LM Backlog D0",
     "delivery_progress": "Delivery Progress D0",
 }
 
@@ -60,8 +63,11 @@ VOLUME_API_KEYS = ("order_volume", "fm_order_volume")
 # Per-tab spreadsheet ID. Unset -> LM_HUB_GOOGLE_SHEET_ID / GOOGLE_SHEET_ID / default.
 # Short aliases (ROSTER_SHEET_ID, ...) work the same as LM_HUB_*.
 SHEET_ID_ENV_BY_TAB: dict[str, tuple[str, ...]] = {
+    "Roster Shifts D0": ("LM_HUB_ROSTER_SHEET_ID", "ROSTER_SHEET_ID"),
     API_TAB_NAMES["roster"]: ("LM_HUB_ROSTER_SHEET_ID", "ROSTER_SHEET_ID"),
     API_TAB_NAMES["backlog"]: ("LM_HUB_BACKLOG_SHEET_ID", "BACKLOG_SHEET_ID"),
+    API_TAB_NAMES["backlog_d0"]: ("LM_HUB_BACKLOG_D0_SHEET_ID", "BACKLOG_D0_SHEET_ID",
+                                  "LM_HUB_BACKLOG_SHEET_ID", "BACKLOG_SHEET_ID"),
     API_TAB_NAMES["delivery_progress"]: (
         "LM_HUB_DELIVERY_PROGRESS_SHEET_ID",
         "DELIVERY_PROGRESS_SHEET_ID",
@@ -70,6 +76,9 @@ SHEET_ID_ENV_BY_TAB: dict[str, tuple[str, ...]] = {
         "LM_HUB_ORDER_VOLUME_SHEET_ID",
         "ORDER_VOLUME_SHEET_ID",
     ),
+    API_TAB_NAMES["order_volume"]: ("LM_HUB_ORDER_VOLUME_SHEET_ID", "ORDER_VOLUME_SHEET_ID"),
+    API_TAB_NAMES["fm_order_volume"]: ("LM_HUB_FM_SHEET_ID", "FM_SHEET_ID",
+                                     "LM_HUB_ORDER_VOLUME_SHEET_ID", "ORDER_VOLUME_SHEET_ID"),
 }
 COMBINED_VOLUME_CSV_NAME = "order_volume_fm_combined.csv"
 
@@ -99,7 +108,6 @@ LEGACY_TAB_RENAMES = (
     ("Roster", "Roster D0"),
     ("Backlog", "Backlog D0"),
     ("Delivery Progress", "Delivery Progress D0"),
-    ("Order Volume", "Order Volume D0"),
 )
 LEGACY_FM_TAB = "FM Order Volume"
 
@@ -286,7 +294,7 @@ def write_combined_order_volume_csv(
 
 
 def migrate_legacy_worksheet_titles(spreadsheet) -> list[str]:
-    """Rename pre-D0 tabs in place. Delete the extra FM tab once combined exists.
+    """Rename pre-D0 operational tabs in place; preserve legacy volume tabs.
 
     Does not touch Backlog Hub or FM_Ontime.
     """
@@ -305,17 +313,6 @@ def migrate_legacy_worksheet_titles(spreadsheet) -> list[str]:
             continue
         titles[old].update_title(new)
         notes.append("renamed tab %r -> %r" % (old, new))
-
-    titles = by_title()
-    if LEGACY_FM_TAB in titles:
-        if COMBINED_VOLUME_TAB in titles:
-            spreadsheet.del_worksheet(titles[LEGACY_FM_TAB])
-            notes.append("deleted tab %r" % (LEGACY_FM_TAB,))
-        else:
-            titles[LEGACY_FM_TAB].update_title(COMBINED_VOLUME_TAB)
-            notes.append(
-                "renamed tab %r -> %r" % (LEGACY_FM_TAB, COMBINED_VOLUME_TAB)
-            )
 
     titles = by_title()
     roster_title = API_TAB_NAMES["roster"]
@@ -438,6 +435,8 @@ def overwrite_sheet_tab_from_csv(
     tab_title: str,
     spreadsheet_id: str | None = None,
     credentials_path: str | Path | None = None,
+    *,
+    migrate_legacy: bool = True,
 ) -> dict:
     """Clear (or create/rename) the named tab, then write CSV header+rows.
 
@@ -485,7 +484,8 @@ def overwrite_sheet_tab_from_csv(
 
     rename_notes: list[str] = []
     try:
-        rename_notes = migrate_legacy_worksheet_titles(spreadsheet)
+        if migrate_legacy:
+            rename_notes = migrate_legacy_worksheet_titles(spreadsheet)
         worksheet, resolve_how = _resolve_or_create_worksheet(
             spreadsheet, title, rows
         )
@@ -565,6 +565,7 @@ def push_csv_to_tab(
     credentials_path: str | Path | None = None,
     *,
     quiet: bool = False,
+    migrate_legacy: bool = True,
 ) -> dict:
     """Push CSV to an exact worksheet title (create/rename as needed)."""
     result = overwrite_sheet_tab_from_csv(
@@ -572,6 +573,7 @@ def push_csv_to_tab(
         tab_title=tab_title,
         spreadsheet_id=spreadsheet_id,
         credentials_path=credentials_path,
+        migrate_legacy=migrate_legacy,
     )
     if not quiet:
         _print_push_ok(result)
@@ -619,6 +621,10 @@ def _guess_tab_from_csv_path(csv_path: Path) -> str | None:
     parts = {p.lower() for p in csv_path.parts}
     if "order_volume_fm_combined" in name:
         return COMBINED_VOLUME_TAB
+    if "backlog_d0" in name:
+        return API_TAB_NAMES["backlog_d0"]
+    if "fm_order_volume" in name or name == "fm_hubs.csv":
+        return API_TAB_NAMES["fm_order_volume"]
     if "roster" in name or "roster" in parts:
         return API_TAB_NAMES["roster"]
     for api_key, title in API_TAB_NAMES.items():

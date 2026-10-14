@@ -1,57 +1,62 @@
-﻿# -*- coding: utf-8 -*-
-"""Backlog D0: data.total only. One tracking_list/search body, no pagination, no network."""
-from export_lm_hubs import backlog_d0_total, build_backlog_d0_body
-
-ORDER_STATUS = (
-    "333,1,42,2,5,409,410,43,44,210,211,72,67,10,581,575,124"
-)
+"""Backlog D0 uses hub delivery progress; no tracking-list requests."""
+import csv
+import uuid
+import pytest
+import export_lm_hubs as lm
 
 
-def test_backlog_d0_total_is_data_total_not_list_length():
-    """Page list can be shorter than total (count=24). D0 is data.total only."""
-    payload = {
-        "retcode": 0,
-        "message": "success",
-        "data": {
-            "total": 58,
-            "list": [{"shipment_id": "S%d" % i} for i in range(3)],
-        },
-    }
-    assert backlog_d0_total(payload) == 58
+def sample():
+    return dict(zip(lm.BACKLOG_D0_METRICS[1:], [1350,4203,34,1500,42]))
 
 
-def test_backlog_d0_total_zero_when_total_is_zero():
-    payload = {"data": {"total": 0, "list": [{"shipment_id": "still-here"}]}}
-    assert backlog_d0_total(payload) == 0
+def test_formula_sample():
+    row=lm.cook_backlog_d0(sample())
+    assert row['backlog_d0']==5587
+    assert row['lm_hub_fleet_delivered_order_qty_eod']==1500
+    assert row['lm_hub_total_driver_qty_eod']==42
 
 
-def test_backlog_d0_total_ignores_top_level_total():
-    """Only data.total counts. A sibling total must not win."""
-    payload = {"total": 999, "data": {"total": 12, "list": []}}
-    assert backlog_d0_total(payload) == 12
+@pytest.mark.parametrize('value',[None,'',True,-1,1.5,'NaN'])
+def test_missing_or_invalid_counts_not_zero(value):
+    row=sample()
+    row[lm.BACKLOG_D0_PARTS[0]]=value
+    with pytest.raises(ValueError): lm.cook_backlog_d0(row)
 
 
-def test_build_backlog_d0_body_is_single_page():
-    body = build_backlog_d0_body(4232)
-    assert isinstance(body, dict)
-    assert body["page_no"] == 1
-    assert body["count"] == 24
-    assert body["current_station_ids"] == "4232"
-    assert isinstance(body["current_station_ids"], str)
-    assert body["order_status"] == ORDER_STATUS
-    # one request body — no multi-page fields
-    for key in ("page_no_list", "pages", "pageno", "next_page"):
-        assert key not in body
+def test_run_api_new_endpoint_and_exact_columns(monkeypatch):
+    calls=[]
+    class Session:
+        def post(self,url,**kwargs):
+            calls.append((url,kwargs['json']))
+            class Response:
+                status_code=200
+                def json(self): return {'retcode':0,'data':{**sample(),'sla_flag':0,'update_at_timestamp':123}}
+            return Response()
+    monkeypatch.setattr(lm,'_thread_session',lambda: (Session(),{}))
+    out=lm.PACK_ROOT/'output'/('test_backlog_d0_'+uuid.uuid4().hex+'.csv')
+    assert lm.run_api('backlog_d0',[{'station_id':168,'station_name':'Hub'}],1,out)==(1,0,1)
+    assert len(calls)==1
+    assert calls[0][0].endswith('operation__lm_delivery_progress__10m_v3')
+    assert calls[0][1]=={'station_id':168}
+    with out.open(encoding='utf-8-sig') as f:
+        reader=csv.DictReader(f)
+        assert reader.fieldnames==['station_id','station_name',*lm.BACKLOG_D0_METRICS,'fetched_at']
+        rows=list(reader)
+    assert rows[0]['backlog_d0']=='5587'
 
 
-def test_build_backlog_d0_body_does_not_advance_page():
-    """Calling the builder again must stay on page 1 / count 24 (no pagination)."""
-    first = build_backlog_d0_body(166)
-    second = build_backlog_d0_body("93")
-    assert first["page_no"] == 1 and first["count"] == 24
-    assert second["page_no"] == 1 and second["count"] == 24
-    assert first["current_station_ids"] == "166"
-    assert second["current_station_ids"] == "93"
-    assert first["order_status"] == ORDER_STATUS
-    assert second["order_status"] == ORDER_STATUS
-    assert first is not second
+def test_age_backlog_no_longer_calls_tracking_search(monkeypatch):
+    calls=[]
+    class Session:
+        def post(self,url,**kwargs):
+            calls.append(url)
+            class Response:
+                status_code=200
+                def json(self): return {'retcode':0,'data':{'list':[{'lm_hub_backlog_gte_1d_order_qty_td':531}]}}
+            return Response()
+    monkeypatch.setattr(lm,'_thread_session',lambda: (Session(),{}))
+    result=lm.fetch_one('backlog',168,'Hub')
+    assert result['ok'] and len(calls)==1
+    assert calls[0].endswith('operation__lm_backlog__10m_v3')
+    assert 'backlog_d0' not in result['rows'][0]
+    assert 'backlog_d0' not in lm.BACKLOG_KEY_METRICS

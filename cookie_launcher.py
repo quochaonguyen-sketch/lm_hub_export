@@ -44,15 +44,17 @@ DEBUG_PROFILE = cci.DEBUG_PROFILE
 LOG_FILE = ROOT / "output" / "cookie_launcher.log"
 LOCK_FILE = ROOT / "output" / "cookie_launcher.lock"
 EXPORT_SCRIPT = ROOT / "export_lm_hubs.py"
+FM_EXPORT_SCRIPT = ROOT / "export_fm_hubs.py"
 LOG_MAX_BYTES = 20 * 1024 * 1024
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 LOG_LISTENER = None
 API_OPTIONS = {
-    "order_volume": ("Sản lượng LM", "Sản lượng đơn hàng theo hub"),
+    "order_volume": ("Sản lượng LM", "Sản lượng đơn hàng theo hub → LM Order Volume D0"),
     "backlog": ("Đơn tồn", "Backlog theo số ngày tồn"),
+    "backlog_d0": ("Backlog D0 theo hub", "Received + Delivering + Onhold → LM Backlog D0"),
     "delivery_progress": ("Tiến độ giao hàng", "Tiến độ giao theo tài xế"),
-    "fm_order_volume": ("Sản lượng FM", "Nhận, lấy và xuất đơn FM"),
-    "roster": ("Nhân sự hôm nay", "Lịch làm việc và chấm công"),
+    "fm_order_volume": ("FM: sản lượng, tiến độ và backlog", "Volume → FM Order Volume D0; backlog seller → FM Pending Pickup Backlog D0"),
+    "roster": ("Nhân sự: tổng hợp và ca", "FTE/BPO/OS, giờ làm và OT → Roster D0 + Roster Shifts D0"),
 }
 
 
@@ -88,6 +90,46 @@ def positive_minutes(value):
     if not math.isfinite(number) or number < 1:
         raise argparse.ArgumentTypeError("Chu kỳ phải từ 1 phút trở lên")
     return number
+
+
+def parse_api_intervals(value):
+    intervals = {}
+    for item in value.split(","):
+        try:
+            key, minutes = item.strip().split("=", 1)
+            key = key.strip()
+            if key not in API_OPTIONS or key in intervals:
+                raise ValueError()
+            intervals[key] = positive_minutes(minutes)
+        except (ValueError, argparse.ArgumentTypeError):
+            raise argparse.ArgumentTypeError("Lịch API dạng delivery_progress=15,order_volume=30; mỗi chu kỳ từ 1 phút")
+    return intervals
+
+
+def parse_daily_time(value):
+    value = str(value).strip().lower()
+    if value in ("off", "none", ""):
+        return None
+    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+        raise argparse.ArgumentTypeError("Giờ chạy tất cả dạng HH:MM (00:00–23:59), hoặc off")
+    return value
+
+
+def _vn_now():
+    return _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=7)))
+
+
+def next_daily_run(now, at):
+    hour, minute = map(int, at.split(":"))
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    return target + _dt.timedelta(days=1) if target < now else target
+
+
+def task_intervals(args):
+    defaults = {key: args.interval_min for key in API_OPTIONS}
+    defaults.update(delivery_progress=15, backlog_d0=15, order_volume=30)
+    defaults.update(getattr(args, "api_intervals", {}) or {})
+    return {key: positive_minutes(str(value)) for key, value in defaults.items()}
 
 
 # ----------------------------------------------------------------- console / log
@@ -285,7 +327,7 @@ def other_export_running(exclude_pid: int | None = None) -> bool:
     for p in procs:
         if exclude_pid and int(p.get("ProcessId") or 0) == exclude_pid:
             continue
-        if "export_lm_hubs.py" in str(p.get("CommandLine") or ""):
+        if any(name in str(p.get("CommandLine") or "") for name in ("export_lm_hubs.py", "export_fm_hubs.py")):
             return True
     return False
 
@@ -410,11 +452,38 @@ def run_export(args) -> int:
         log("  Export khac dang chay -> bo qua lan nay.")
         return -1
     apis = getattr(args, "apis", "all")
-    cmd = [sys.executable, "-u", str(EXPORT_SCRIPT), "--apis", apis]
+    chosen = parse_apis(apis).split(",")
+    lm_apis = [key for key in chosen if key != "fm_order_volume"]
+    commands = []
+    if lm_apis:
+        commands.append([sys.executable, "-u", str(EXPORT_SCRIPT), "--apis", ",".join(lm_apis)])
+    if "fm_order_volume" in chosen:
+        from google_sheets_export import resolve_sheet_id
+        commands.append([sys.executable, "-u", str(FM_EXPORT_SCRIPT),
+                         "--google-sheet-id", resolve_sheet_id(tab_title="FM Order Volume D0"),
+                         "--google-sheet-tab", "FM Order Volume D0"])
+    result = 0
+    for cmd in commands:
+        pause(0, args)
+        rc = run_export_command(args, cmd)
+        if rc == 4 and Path(cmd[2]).name == "export_fm_hubs.py":
+            log("  FM: SPX tu choi xac thuc (993000161). Lam moi cookie va thu lai mot lan.")
+            report(args, "refresh")
+            if refresh_cookie(args):
+                pause(0, args)
+                rc = run_export_command(args, cmd)
+                if rc == 4:
+                    log("  FM van loi xac thuc sau refresh. Kiem tra dang nhap SPX; dung retry luot nay.")
+        if rc:
+            result = rc
+    return result
+
+
+def run_export_command(args, cmd):
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     t0 = time.time()
     report(args, "export")
-    log(f"[{_now():%H:%M}] Export bat dau: export_lm_hubs.py --apis {apis} (log: output\\{LOG_FILE.name})")
+    log(f"[{_now():%H:%M}] Export bat dau: {Path(cmd[2]).name} (log: output\\{LOG_FILE.name})")
     proc = subprocess.Popen(cmd, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             env=env, text=True, encoding="utf-8", errors="replace", bufsize=1,
                             creationflags=NO_WINDOW)
@@ -515,11 +584,110 @@ def build_parser():
     ap.add_argument("--once", action="store_true", help="Chay 1 lan roi thoat (test)")
     ap.add_argument("--show-export-output", action="store_true", help="In log export ra man hinh (mac dinh chi ghi file)")
     ap.add_argument("--apis", type=parse_apis, default="all", help="API cần chạy, cách nhau bằng dấu phẩy; mặc định all")
+    ap.add_argument("--api-intervals", type=parse_api_intervals, default={},
+                    help="Lịch riêng (phút), ví dụ delivery_progress=15,order_volume=30")
+    ap.add_argument("--daily-all-at", type=parse_daily_time, default="23:30",
+                    help="Thêm lượt chạy tất cả API mỗi ngày theo giờ VN (mặc định 23:30; off để tắt)")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--gui", action="store_true", help="Mở cửa sổ điều khiển")
     mode.add_argument("--cli", action="store_true", help="Chạy console (không mở giao diện)")
     ap.add_argument("--start-delayed", action="store_true", help="Đợi đủ chu kỳ trước lần chạy đầu tiên")
     return ap
+
+
+def run_task_schedule(args):
+    """Independent monotonic deadlines; one export at a time, no catch-up bursts."""
+    keys = parse_apis(args.apis).split(",")
+    intervals = task_intervals(args)
+    now = time.monotonic()
+    due = {key: now + (intervals[key] * 60 if args.start_delayed else 0) for key in keys}
+    cookie_due = now + args.interval_min * 60
+    done = set()
+    all_ok = True
+    daily_at = getattr(args, "daily_all_at", "23:30") if not args.once else None
+    daily_next = next_daily_run(_vn_now(), daily_at) if daily_at else None
+    if daily_next:
+        log(f"  Lich chay tat ca: {daily_at} gio VN moi ngay | luot toi {daily_next:%d/%m %H:%M}")
+    while True:
+        next_due = min(due.values()) if args.once else min(min(due.values()), cookie_due)
+        if daily_next:
+            daily_due = time.monotonic() + max(0, (daily_next - _vn_now()).total_seconds())
+            next_due = min(next_due, daily_due)
+        report(args, "waiting", due=next_due, task_due=dict(due),
+               daily_all_at=daily_next.isoformat() if daily_next else None)
+        force = False
+        while time.monotonic() < next_due:
+            pause(min(0.2, next_due - time.monotonic()), args)
+            wake = getattr(args, "run_now_event", None)
+            if wake and wake.is_set():
+                wake.clear()
+                force = True
+                break
+        pause(0, args)
+        wake = getattr(args, "run_now_event", None)
+        if wake and wake.is_set():
+            wake.clear()
+            force = True
+        if daily_next and _vn_now() >= daily_next:
+            daily_next += _dt.timedelta(days=1)
+            while daily_next <= _vn_now():
+                daily_next += _dt.timedelta(days=1)
+            run_args = argparse.Namespace(**vars(args))
+            run_args.apis = "all"
+            report(args, "task_started", task="all", task_due=dict(due))
+            log(f"  Luot {daily_at} gio VN: chay tat ca API mot lan")
+            try:
+                ok = one_cycle(run_args, daily_next)
+            except (KeyboardInterrupt, CycleCancelled):
+                raise
+            except Exception as exc:
+                ok = False
+                log(f"  Loi luot chay tat ca: {exc!r}")
+            for key in keys:
+                due[key] = time.monotonic() + intervals[key] * 60
+            cookie_due = time.monotonic() + args.interval_min * 60
+            report(args, "finished", ok=ok, at=_now().strftime("%H:%M:%S"),
+                   task="all", task_due=dict(due))
+            continue
+        if not args.once and time.monotonic() >= cookie_due:
+            cookie_args = argparse.Namespace(**vars(args))
+            cookie_args.no_export = True
+            try:
+                one_cycle(cookie_args, _now() + _dt.timedelta(minutes=args.interval_min))
+            except (KeyboardInterrupt, CycleCancelled):
+                raise
+            except Exception as exc:
+                log(f"  Loi kiem tra cookie: {exc!r}")
+            cookie_due = time.monotonic() + args.interval_min * 60
+        ready = [key for key in keys if force or due[key] <= time.monotonic()]
+        for key in ready:
+            pause(0, args)
+            run_args = argparse.Namespace(**vars(args))
+            run_args.apis = key
+            report(args, "task_started", task=key, task_due=dict(due))
+            log(f"  Tac vu {key}: chu ky rieng {intervals[key]:g} phut")
+            try:
+                ok = one_cycle(run_args, _now() + _dt.timedelta(minutes=intervals[key]))
+            except (KeyboardInterrupt, CycleCancelled):
+                raise
+            except Exception as exc:
+                ok = False
+                log(f"  Loi tac vu {key}: {exc!r}")
+            all_ok = all_ok and ok
+            done.add(key)
+            due[key] = time.monotonic() + intervals[key] * 60
+            # The task already validated the cookie, so reset its check deadline.
+            cookie_due = time.monotonic() + args.interval_min * 60
+            report(args, "finished", ok=ok, at=_now().strftime("%H:%M:%S"),
+                   task=key, task_due=dict(due))
+            if daily_next and _vn_now() >= daily_next:
+                break
+        if args.once:
+            for key in done:
+                due.pop(key, None)
+            keys = [key for key in keys if key not in done]
+            if not keys:
+                return 0 if all_ok else 1
 
 
 def run_loop(args) -> int:
@@ -532,6 +700,8 @@ def run_loop(args) -> int:
     log(f"=== Cookie launcher start {_now():%Y-%m-%d %H:%M} | moi {args.interval_min:g} phut | "
         f"refresh khi < {args.refresh_before_min:g} phut | export={'OFF' if args.no_export else args.apis} ===")
     try:
+        if not args.no_export:
+            return run_task_schedule(args)
         due = time.monotonic() + (interval if args.start_delayed else 0)
         while True:
             report(args, "waiting", due=due)

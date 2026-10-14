@@ -39,8 +39,16 @@ function exportAttendanceFromBigQuery() {
       ORDER BY date, station_id
     `;
     const result = attendanceQueryAllPages_(config, query);
-    const headers = result.fields.map(field => field.name);
-    const values = result.rows.map(row => row.f.map((cell, index) => {
+    const excludedColumns = new Set([
+      'data_status', 'clock_out_channels', 'clock_in_channels',
+      'clock_out_statuses', 'clock_in_statuses', 'last_clock_out',
+      'first_clock_in', 'missing_planned_hours_rows'
+    ]);
+    const columnIndexes = result.fields.map((field, index) => index)
+      .filter(index => !excludedColumns.has(result.fields[index].name));
+    const headers = columnIndexes.map(index => result.fields[index].name);
+    const values = result.rows.map(row => columnIndexes.map(index => {
+      const cell = row.f[index];
       if (cell.v === null || cell.v === undefined) return '';
       const type = result.fields[index].type;
       if (['INTEGER', 'INT64', 'FLOAT', 'FLOAT64', 'NUMERIC'].includes(type)) {

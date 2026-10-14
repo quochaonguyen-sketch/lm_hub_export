@@ -15,11 +15,6 @@
     "mode": "NULLABLE"
   },
   {
-    "name": "data_status",
-    "type": "STRING",
-    "mode": "NULLABLE"
-  },
-  {
     "name": "error",
     "type": "STRING",
     "mode": "NULLABLE"
@@ -126,11 +121,6 @@
   },
   {
     "name": "missing_actual_hours_rows",
-    "type": "INTEGER",
-    "mode": "NULLABLE"
-  },
-  {
-    "name": "missing_planned_hours_rows",
     "type": "INTEGER",
     "mode": "NULLABLE"
   }

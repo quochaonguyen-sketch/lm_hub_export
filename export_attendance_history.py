@@ -30,17 +30,15 @@ TOTAL_FIELDS = tuple("total_" + field for field in HOUR_FIELDS)
 COUNT_FIELDS = ("total_people", "present_people", "absent_people", "leave_people",
                 "rest_people", "unknown_people", "late_people", "claim_people",
                 "missing_clock_in_people", "missing_clock_out_people", "missing_identity_people")
-DAILY_COLUMNS = ("date", "station_id", "station_name", "data_status", "error",
+DAILY_COLUMNS = ("date", "station_id", "station_name", "error",
                  "api_total", "raw_rows", "kept_rows", "dropped_rows", *COUNT_FIELDS,
-                 *TOTAL_FIELDS, "missing_actual_hours_rows", "missing_planned_hours_rows")
+                 *TOTAL_FIELDS, "missing_actual_hours_rows")
 DETAIL_COLUMNS = ("date", "station_id", "station_name", "person_key", "biz_staff_id",
                   "staff_id", "staff_name", "agency", "contract_type", "department_name",
                   "attendance_state", "has_leave", "leave_status", "has_rest_day", "is_late",
                   "claim_status", "has_ot_claim", "record_count", *HOUR_FIELDS,
-                  "missing_actual_hours_rows", "missing_planned_hours_rows",
-                  "missing_identity", "missing_clock_in", "missing_clock_out",
-                  "first_clock_in", "last_clock_out", "clock_in_statuses", "clock_out_statuses",
-                  "clock_in_channels", "clock_out_channels", "data_status")
+                  "missing_actual_hours_rows",
+                  "missing_identity", "missing_clock_in", "missing_clock_out")
 
 
 def previous_month(day):

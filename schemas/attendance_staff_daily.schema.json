@@ -120,11 +120,6 @@
     "mode": "NULLABLE"
   },
   {
-    "name": "missing_planned_hours_rows",
-    "type": "INTEGER",
-    "mode": "NULLABLE"
-  },
-  {
     "name": "missing_identity",
     "type": "INTEGER",
     "mode": "NULLABLE"
@@ -137,41 +132,6 @@
   {
     "name": "missing_clock_out",
     "type": "INTEGER",
-    "mode": "NULLABLE"
-  },
-  {
-    "name": "first_clock_in",
-    "type": "TIMESTAMP",
-    "mode": "NULLABLE"
-  },
-  {
-    "name": "last_clock_out",
-    "type": "TIMESTAMP",
-    "mode": "NULLABLE"
-  },
-  {
-    "name": "clock_in_statuses",
-    "type": "STRING",
-    "mode": "NULLABLE"
-  },
-  {
-    "name": "clock_out_statuses",
-    "type": "STRING",
-    "mode": "NULLABLE"
-  },
-  {
-    "name": "clock_in_channels",
-    "type": "STRING",
-    "mode": "NULLABLE"
-  },
-  {
-    "name": "clock_out_channels",
-    "type": "STRING",
-    "mode": "NULLABLE"
-  },
-  {
-    "name": "data_status",
-    "type": "STRING",
     "mode": "NULLABLE"
   }
 ]

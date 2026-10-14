@@ -56,7 +56,7 @@ APIs:
 
                      lm_hub_to_deliver_backlog_eq_1d..eq_6d / gte_7d, lm_hub_backlog_gte_1d, ...
 
-                     backlog_d0 = POST tracking_list/search data.total (one page, count=24)
+  backlog_d0         operation__lm_delivery_progress__10m_v3; received + delivering + onhold
 
   delivery_progress  operation__lm_delivery_progress_all_fleets__10m_v3
 
@@ -70,35 +70,15 @@ APIs:
 
                      data is one object; CSV is ONE ROW PER HUB
 
-  roster (alias: event_list)  TODAY-ONLY hub summary (Asia/Saigon)
-
-                     1) POST /api/wfm/admin/ops_calendar/ops_calendar_list
-
-                        body: {pageno, count, station_id, agency_id (default 0),
-
-                               range_start_time, range_end_time}  # both = today midnight VN
-
-                     2) POST /api/admin/basicserver/change_station/ {station_id}
-
-                        then GET statistic_data_list
-
-                        ?pageno&count=100&staff_type=2&start_time=today_midnight&end_time=end_of_today
-
-                        (API is current-station scoped; station_id query alone returns empty;
-
-                        paginate with a bounded page budget; data.total is often
-
-                     the agency roster total, not today's count; day-filter client-side)
-
-                     Keep calendar people with non-empty event_list for today + Event Station
-
-                     (event_station_id) only â€” never Profile Station. Labor: prefer attendance FTE/OS/BPO when attendance is complete &
-                     labeled; else calendar (Part-time->OS first, else Inhouse->FTE,
-                     Full-time->BPO) with attendance late/labor fallback. Maintenance hubs get a second pass.
-
-                     CSV: one hub row - scheduled/present/late + FTE/OS/BPO + attendance_pct
-
-
+  roster (alias: event_list) TODAY-ONLY hub and shift summaries (Asia/Saigon)
+                     POST event_list_v2 (event_type=2, today midnight..midnight)
+                     GET event_detail_staff_list (paged by event_id, count=24)
+                     FTE/BPO: clocked-in API2 staff, no staff station-name filter.
+                     Inhouse-Full-time = FTE; both Agency/Inhouse Skilled = BPO.
+                     OS = API1 agency actual. API2 always fetches live; cache disabled.
+                     Actual totals stay API1; differences are stored in debug CSV.
+                     Gender 1=Nam, 2=Nữ, 3=Chưa rõ; unknown gender counts included.
+                     Checkin or Claim counts presence; work hours use checkout or fetch time.
 
 Hub fail -> SKIP (khong ghi CSV). Exit 0 neu >=1 OK; exit 1 neu ALL fail.
 
@@ -127,6 +107,7 @@ import sys
 import threading
 
 import time
+from decimal import Decimal, InvalidOperation
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -137,6 +118,9 @@ from pathlib import Path
 
 
 from spx_cookies import CookieError, build_session, resolve_cookie_file
+import attendance_event_api_test as attendance_events
+import requests
+from roster_shifts import SHIFT_COLUMNS, SHIFT_TAB, csv_path as roster_shifts_path, summarize as summarize_roster_shifts
 
 
 
@@ -248,6 +232,12 @@ API_SPECS = {
 
     ),
 
+    "backlog_d0": (
+        "operation__lm_delivery_progress__10m_v3",
+        "lm_backlog_d0_export.csv",
+        "dict",
+        "fm_order_volume_probe",
+    ),
     "delivery_progress": (
 
         "operation__lm_delivery_progress_all_fleets__10m_v3",
@@ -274,13 +264,13 @@ API_SPECS = {
 
     "roster": (
 
-        "ops_calendar_list",  # marker; real URLs are ROSTER_*_URL
+        "event_list_v2",  # real URL: attendance_events.EVENT_URL
 
         "roster_today_export.csv",
 
         "roster_hub",
 
-        "roster_calendar",
+        "roster_events",
 
     ),
 
@@ -292,7 +282,7 @@ API_ALIASES = {
 
 }
 
-DEFAULT_APIS = ("order_volume", "backlog")
+DEFAULT_APIS = ("order_volume", "backlog", "backlog_d0")
 
 DEFAULT_HUBS = PACK_ROOT / "data" / "hubs.csv"
 
@@ -316,13 +306,20 @@ ORDER_VOLUME_KEY_METRICS = (
 
     "lm_hub_delivered_order_qty_eod",
 
+    "pending_inbound",
+
 )
+ORDER_VOLUME_EXCLUDED_METRICS = frozenset({
+    "data_from_time", "lm_hub_avg_daily_delivered_order_qty_7d",
+    "lm_hub_avg_daily_returned_to_seller_order_qty_7d",
+    "lm_hub_return_inbounded_order_qty_eod", "lm_hub_returned_to_seller_order_qty_eod",
+    "max_time",
+})
 
 # Exact backlog CSV allowlist. Keep identity columns and fetched_at in write_csv.
 
 BACKLOG_KEY_METRICS = (
 
-    "backlog_d0",
 
     "lm_hub_backlog_gte_1d_order_qty_td",
 
@@ -352,7 +349,6 @@ BACKLOG_CSV_HEADERS = {
 
     "station_name": "station_name",
 
-    "backlog_d0": "backlog_d0",
 
     "lm_hub_backlog_gte_1d_order_qty_td": "total_backlog D-1",
 
@@ -424,32 +420,16 @@ FM_ORDER_VOLUME_KEY_METRICS = (
 
 # Roster today hub-summary CSV allowlist (identity + fetched_at added in write_csv).
 
-# Dropped old event_list_v2 / staff_search cols: grain, slot_code, labor_type, agency_name,
+# Detailed event/staff fields are written to separate debug/staff CSVs.
 
 # scheduled/actual/planned_headcount, off_count, event_department_name, ...
 
-ROSTER_KEY_METRICS = (
-
-    "event_date_iso",
-
-    "scheduled_count",
-
-    "present_count",
-
-    "late_count",
-
-    "fte_count",
-
-    "os_count",
-
-    "bpo_count",
-
-    "attendance_pct",
-
-)
-
-
-
+ROSTER_KEY_METRICS = tuple(k for k in attendance_events.HUB_COLUMNS
+                           if k not in ("station_id", "station_name", "fetched_at"))
+ROSTER_EVENT_SHIFT_METRICS = tuple(k for k in attendance_events.SHIFT_COLUMNS
+                                 if k not in ("station_id", "station_name", "fetched_at"))
+_ROSTER_EVENTS_NO_CACHE = False
+_ROSTER_EVENTS_REFRESH_CACHE = False
 
 
 def default_roster_date_range():
@@ -512,7 +492,7 @@ def build_request_body(api_key, station_id):
 
     backlog REQUIRES is_all (browser sends {"is_all": 0}); station_id alone -> -21001.
 
-    roster uses ops_calendar_list body (agency_id + range midnight..midnight).
+    roster uses event_list_v2 POST (event_type=2, today midnight..midnight).
 
     """
 
@@ -524,27 +504,11 @@ def build_request_body(api_key, station_id):
 
         return {"is_all": 0, "station_id": sid}
 
-    if body_kind == "roster_calendar":
-
-        # Calendar range_end_time = midnight (same as start), NOT end-of-day.
-
-        day_start = int(_ROSTER_DATE_FROM)
-
-        return {
-
-            "pageno": 1,
-
-            "count": 100,
-
-            "station_id": sid,
-
-            "agency_id": int(_ROSTER_AGENCY_ID),
-
-            "range_start_time": day_start,
-
-            "range_end_time": day_start,
-
-        }
+    if body_kind == "roster_events":
+        day = datetime.fromtimestamp(_ROSTER_DATE_FROM, TZ).date()
+        midnight = attendance_events.day_start(day)
+        return {"event_date_from": midnight, "event_date_to": midnight,
+                "event_type": 2, "station_id": sid}
 
     # station_only and fm_order_volume_probe start with station_id only.
 
@@ -3266,6 +3230,8 @@ def _cook_roster_hub_summary(
             "attendance_pct": pct,
 
             "metric_notes": ";".join(notes),
+            "_shift_rows": summarize_roster_shifts(cal_rows, att_rows, station_id, day_start,
+                                                  sys.modules[__name__], att_err=att_err),
 
         }
 
@@ -3324,74 +3290,106 @@ def _extract_rows(body, mode):
 
 
 
-TRACKING_LIST_SEARCH_URL = (
-    "https://spx.shopee.vn/api/fleet_order/order/tracking_list/search"
+BACKLOG_D0_PARTS = (
+    "lm_hub_fleet_received_in_system_order_qty_td",
+    "lm_hub_fleet_delivering_in_system_order_qty_eod",
+    "lm_hub_fleet_onhold_in_system_order_qty_eod",
 )
-BACKLOG_D0_ORDER_STATUS = (
-    "333,1,42,2,5,409,410,43,44,210,211,72,67,10,581,575,124"
+BACKLOG_D0_METRICS = (
+    "backlog_d0", *BACKLOG_D0_PARTS,
+    "lm_hub_fleet_delivered_order_qty_eod", "lm_hub_total_driver_qty_eod",
 )
-BACKLOG_D0_PAGE_COUNT = 24
 
 
-def backlog_d0_total(payload):
-    """Return tracking_list data.total as int.
-
-    Ignores list length and any top-level total. 0 stays 0.
-    """
-    data = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(data, dict) or "total" not in data:
-        raise ValueError("tracking_list response missing data.total")
-    total = data["total"]
-    if isinstance(total, bool) or total is None:
-        raise ValueError("tracking_list data.total is not an integer")
-    return int(total)
-
-
-def build_backlog_d0_body(station_id):
-    """Single-page tracking_list/search body. New dict every call. No pagination."""
-    return {
-        "current_station_ids": str(station_id),
-        "order_status": BACKLOG_D0_ORDER_STATUS,
-        "page_no": 1,
-        "count": BACKLOG_D0_PAGE_COUNT,
-    }
-
-
-def fetch_backlog_d0_total(sess, headers, station_id):
-    """POST tracking_list/search once. data.total is backlog D0 for the hub.
-
-    tracking_list honors current_station_ids but still scopes to the
-    session station: querying another hub while parked on 93 returns only
-    the overlap. Switch first, search one page, then restore.
-    Serialized with attendance change_station (same cookie session).
-    """
-    body = build_backlog_d0_body(station_id)
-    with _ATTENDANCE_CACHE_LOCK:
-        _remember_original_station(sess, headers)
-        ok, err = _change_station(sess, headers, station_id)
-        if not ok:
-            raise ValueError("change_station: %s" % (err or "failed"))
+def cook_backlog_d0(row, station_id=None):
+    if station_id is not None and row.get("station_id") is not None and str(row["station_id"]) != str(station_id):
+        raise ValueError("backlog D0 response station_id mismatch")
+    values = {}
+    for key in BACKLOG_D0_METRICS[1:]:
+        raw = row.get(key)
+        if raw in (None, "") or isinstance(raw, bool):
+            raise ValueError("backlog D0 missing/null count: " + key)
         try:
-            resp = sess.post(
-                TRACKING_LIST_SEARCH_URL,
-                headers=headers,
-                json=body,
-                timeout=60,
-            )
-        finally:
-            orig = _ATTENDANCE_ORIGINAL_STATION
-            if orig not in (None, "") and int(orig) != int(station_id):
-                _change_station(sess, headers, orig)
-    payload = resp.json()
-    if not isinstance(payload, dict):
-        raise ValueError("tracking_list non-dict http=%s" % getattr(resp, "status_code", None))
-    ret = payload.get("retcode")
-    if ret not in (0, "0"):
-        raise ValueError(
-            "tracking_list http=%s retcode=%s message=%s"
-            % (getattr(resp, "status_code", None), ret, payload.get("message") or "")
-        )
-    return backlog_d0_total(payload)
+            value = Decimal(str(raw))
+        except InvalidOperation as exc:
+            raise ValueError("backlog D0 invalid count: " + key) from exc
+        if not value.is_finite() or value < 0 or value != value.to_integral_value():
+            raise ValueError("backlog D0 invalid count: " + key)
+        values[key] = int(value)
+    values["backlog_d0"] = sum(values[key] for key in BACKLOG_D0_PARTS)
+    return values
+
+
+LM_PENDING_INBOUND_ENDPOINT = "operation__lm_linehaul_trip_total_transporting__10m_v4"
+LM_PENDING_INBOUND_PARTS = (
+    "lm_hub_loading_order_qty_td", "lm_hub_to_inbound_order_qty_td",
+)
+
+
+def _fetch_lm_pending_inbound(sess, headers, station_id):
+    """Fetch the same hub's linehaul counts; explicit null counts represent zero."""
+    response, body = None, None
+    try:
+        for payload in ({"station_id": int(station_id)},
+                        {"station_id": int(station_id), "is_all": 0}):
+            response = sess.post(API_BASE + LM_PENDING_INBOUND_ENDPOINT,
+                                 headers=headers, json=payload, timeout=60)
+            body = response.json()
+            if str(body.get("retcode")) != "-21001":
+                break
+        if response.status_code != 200 or body.get("retcode") != 0:
+            raise ValueError("HTTP=%s retcode=%s %s" % (
+                response.status_code, body.get("retcode"), body.get("message") or ""))
+        rows = _extract_rows(body, "list_all")
+        matches = [r for r in rows if str(r.get("station_id")) == str(station_id)]
+        if len(matches) != 1:
+            raise ValueError("expected one matching hub row, got %d" % len(matches))
+        total = 0
+        for key in LM_PENDING_INBOUND_PARTS:
+            if key not in matches[0]:
+                raise ValueError("missing count: " + key)
+            raw = matches[0][key]
+            value = Decimal(0) if raw is None else Decimal(str(raw))
+            if isinstance(raw, bool) or not value.is_finite() or value < 0 or value != value.to_integral_value():
+                raise ValueError("invalid count: " + key)
+            total += int(value)
+        return {"ok": True, "pending_inbound": total, "response": body}
+    except Exception as exc:
+        return {"ok": False, "error": "pending inbound: %s" % exc,
+                "http": response.status_code if response is not None else None,
+                "retcode": body.get("retcode") if isinstance(body, dict) else None,
+                "response": body}
+
+
+def _fetch_roster_event_hub(sess, headers, station_id, station_name_hint, fetched_at):
+    """Launcher roster uses the same tested event APIs and labor rules; no cache."""
+    started = time.perf_counter()
+    args = attendance_events.parser().parse_args(["--station-id", str(station_id)])
+    args.date = datetime.fromtimestamp(_ROSTER_DATE_FROM, TZ).date()
+    args.no_cache = _ROSTER_EVENTS_NO_CACHE
+    args.refresh_cache = _ROSTER_EVENTS_REFRESH_CACHE
+    request_body = build_request_body("roster", station_id)
+    result = dict(ok=False, station_id=station_id, station_name=station_name_hint,
+                  fetched_at=fetched_at, http=None, retcode=None, request_body=request_body,
+                  ms=0, error=None, rows=[])
+    try:
+        data = attendance_events.collect_hub_attendance(sess, headers, station_id, args)
+        hub_rows = attendance_events.hub_totals(data["summaries"],
+            [dict(station_id=station_id, station_name=station_name_hint, status="ok")], args.date)
+        for hub in hub_rows:
+            hub["station_name"] = station_name_hint or hub.get("station_name") or ""
+            hub["fetched_at"] = fetched_at
+            hub["_shift_rows"] = data["summaries"]
+            hub["_staff_rows"] = data["details"]
+            hub["_debug_rows"] = data["summaries"]
+            hub["_review_rows"] = attendance_events.review_rows(data["summaries"], data["details"])
+        result.update(ok=True, http=200, retcode=0, rows=hub_rows,
+                      station_name=hub_rows[0]["station_name"] if hub_rows else station_name_hint,
+                      partial=data["failed"] > 0, detail_failures=data["failed"])
+    except (attendance_events.ApiError, requests.RequestException, OSError) as exc:
+        result["error"] = str(exc)
+    result["ms"] = (time.perf_counter() - started) * 1000
+    return result
 
 
 def fetch_one(api_key, station_id, station_name_hint=""):
@@ -3404,107 +3402,8 @@ def fetch_one(api_key, station_id, station_name_hint=""):
 
 
 
-    # Roster: two WFM APIs (calendar + attendance), not data_api mart.
-
     if api_key == "roster":
-
-        t0 = time.perf_counter()
-
-        req_body = build_request_body(api_key, station_id)
-
-        cal_rows, cal_err, allow_att, cal_labor_rows = _fetch_ops_calendar(
-
-            sess, headers, station_id
-
-        )
-
-        att_rows, att_err = _fetch_attendance_stats(sess, headers, station_id)
-
-        ms = (time.perf_counter() - t0) * 1000
-
-        if cal_err:
-
-            err_out = str(cal_err)
-
-            if "data:null" in err_out.lower() or "empty ops_calendar" in err_out.lower():
-
-                err_out = "skip_reason=data:null | %s" % err_out
-
-            elif _soft_api_message(err_out) or "soft throttle" in err_out.lower():
-
-                err_out = "skip_reason=soft_throttle | %s" % err_out
-
-            return {
-
-                "ok": False,
-
-                "station_id": station_id,
-
-                "station_name": station_name_hint,
-
-                "fetched_at": fetched_at,
-
-                "http": None,
-
-                "retcode": None,
-
-                "request_body": req_body,
-
-                "ms": ms,
-
-                "error": err_out,
-
-                "rows": [],
-
-            }
-
-        rows = _cook_roster_hub_summary(
-
-            cal_rows,
-
-            att_rows,
-
-            station_id,
-
-            station_name_hint,
-
-            None,
-
-            att_err,
-
-            allow_att_without_esid=bool(allow_att),
-
-            cal_labor_rows=cal_labor_rows,
-
-        )
-
-        return {
-
-            "ok": True,
-
-            "station_id": station_id,
-
-            "station_name": station_name_hint
-
-            or ((rows[0].get("station_name") if rows else "") or ""),
-
-            "fetched_at": fetched_at,
-
-            "http": 200,
-
-            "retcode": 0,
-
-            "request_body": req_body,
-
-            "ms": ms,
-
-            "error": None,
-
-            "rows": rows,
-
-        }
-
-
+        return _fetch_roster_event_hub(sess, headers, station_id, station_name_hint, fetched_at)
 
     url = API_BASE + endpoint
 
@@ -3585,24 +3484,27 @@ def fetch_one(api_key, station_id, station_name_hint=""):
             row.setdefault("station_name", station_name_hint)
 
     backlog_d0_error = None
-
-    if api_key == "backlog" and ok and rows:
-
+    if api_key == "backlog_d0" and ok:
         try:
+            rows = [{**rows[0], **cook_backlog_d0(rows[0], station_id)}]
+        except ValueError as exc:
+            ok = False
+            backlog_d0_error = str(exc)
+            rows = []
 
-            rows[0]["backlog_d0"] = fetch_backlog_d0_total(
-
-                sess, headers, station_id
-
-            )
-
-        except Exception as exc:
-
-            backlog_d0_error = "%s: %s" % (type(exc).__name__, exc)
-
-            rows[0]["backlog_d0"] = ""
-
+    pending_inbound = None
+    if api_key == "order_volume" and ok:
+        if any(str(row.get("station_id")) != str(station_id) for row in rows):
+            pending_inbound = {"ok": False, "error": "order volume response station_id mismatch"}
+        else:
+            pending_inbound = _fetch_lm_pending_inbound(sess, headers, station_id)
         ms = (time.perf_counter() - t0) * 1000
+        if pending_inbound["ok"]:
+            for row in rows:
+                row["pending_inbound"] = pending_inbound["pending_inbound"]
+        else:
+            ok, rows = False, []
+            retcode = pending_inbound.get("retcode")
 
     msg = str((body.get("message") if isinstance(body, dict) else None) or "")
 
@@ -3626,7 +3528,10 @@ def fetch_one(api_key, station_id, station_name_hint=""):
 
         "ms": ms,
 
-        "error": None if ok else (msg or "empty/fail"),
+        "error": None if ok else (backlog_d0_error or
+                                  (pending_inbound or {}).get("error") or msg or "empty/fail"),
+
+        "pending_inbound_response": (pending_inbound or {}).get("response"),
 
         "backlog_d0_error": backlog_d0_error,
 
@@ -3638,7 +3543,7 @@ def fetch_one(api_key, station_id, station_name_hint=""):
 
 
 
-def write_csv(path, results, allowed_metrics=None, header_map=None):
+def write_csv(path, results, allowed_metrics=None, header_map=None, excluded_metrics=()):
 
     flat = []
 
@@ -3677,6 +3582,8 @@ def write_csv(path, results, allowed_metrics=None, header_map=None):
     for row in flat:
 
         for key in row:
+            if key in excluded_metrics:
+                continue
 
             if key in ("station_id", "station_name", "fetched_at"):
 
@@ -3782,15 +3689,17 @@ def write_csv(path, results, allowed_metrics=None, header_map=None):
 
 def run_api(api_key, hubs, workers, out_path):
 
+    out_path = Path(out_path)
+
     endpoint, _name, mode, _bk = API_SPECS[api_key]
 
-    ep_show = ROSTER_CALENDAR_URL if api_key == "roster" else endpoint
+    ep_show = attendance_events.EVENT_URL if api_key == "roster" else endpoint
 
     hub_workers = max(1, int(workers))
 
     if api_key == "roster":
 
-        # Auto-cap roster hub concurrency; calendar POSTs also rate-limited.
+        # Keep event/detail request concurrency bounded.
 
         hub_workers = max(1, min(hub_workers, int(_ROSTER_WORKER_CAP)))
 
@@ -3804,99 +3713,11 @@ def run_api(api_key, hubs, workers, out_path):
 
     )
 
-    if api_key == "roster" and int(workers) > int(hub_workers):
-
-        print(
-
-            "  roster workers capped %s -> %s "
-
-            "(calendar global limit concurrent=%s interval=%.2fs); "
-
-            "--workers still accepted for other APIs"
-
-            % (
-
-                workers,
-
-                hub_workers,
-
-                _CALENDAR_MAX_CONCURRENT,
-
-                _CALENDAR_MIN_INTERVAL_S,
-
-            ),
-
-            flush=True,
-
-        )
-
     if api_key == "roster":
-
-        _reset_attendance_cache()
-
-        print(
-
-            "  roster today agency_id=%s cal_range=%s (%s)..same att_end=%s (%s)"
-
-            % (
-
-                _ROSTER_AGENCY_ID,
-
-                _ROSTER_DATE_FROM,
-
-                _unix_to_iso_saigon(_ROSTER_DATE_FROM),
-
-                _ROSTER_DATE_TO,
-
-                _unix_to_iso_saigon(_ROSTER_DATE_TO),
-
-            ),
-
-            flush=True,
-
-        )
-
-        # Attendance is current-station scoped: each hub calls change_station
-
-        # then GETs statistic_data_list under a process lock (see
-
-        # _fetch_attendance_stats). No global prefetch.
-
-        print(
-
-            "  attendance mode=per-hub change_station+statistic_data_list",
-
-            flush=True,
-
-        )
-
-        try:
-
-            sess, headers = _thread_session()
-
-            _remember_original_station(sess, headers)
-
-            print(
-
-                "  attendance original_station=%s"
-
-                % (_ATTENDANCE_ORIGINAL_STATION,),
-
-                flush=True,
-
-            )
-
-        except Exception as exc:
-
-            print(
-
-                "  attendance original_station lookup failed: %s"
-
-                % exc,
-
-                flush=True,
-
-            )
+        print("  roster events: POST event_list_v2 + GET event_detail_staff_list | "
+              "day=%s | workers=%s | cache=%s" % (
+                  _unix_to_iso_saigon(_ROSTER_DATE_FROM), hub_workers,
+                  "disabled"), flush=True)
 
     results = []
 
@@ -4010,20 +3831,6 @@ def run_api(api_key, hubs, workers, out_path):
 
 
 
-    if api_key == "roster":
-
-        try:
-
-            sess, headers = _thread_session()
-
-            _restore_original_station(sess, headers)
-
-        except Exception as exc:
-
-            print("  attendance restore failed: %s" % exc, flush=True)
-
-
-
     ok_items = [r for r in results if r["ok"]]
 
     skip_items = [r for r in results if not r["ok"]]
@@ -4047,25 +3854,16 @@ def run_api(api_key, hubs, workers, out_path):
             )
 
         elif rows and api_key == "backlog":
-
             r0 = rows[0]
-
-            d0_note = ""
-
-            if item.get("backlog_d0_error"):
-
-                d0_note = " d0_err=%s" % _safe_console(item.get("backlog_d0_error"))
-
-            extra = " backlog_d0=%s gte_1d=%s to_deliver_eq_1d=%s%s" % (
-
-                r0.get("backlog_d0"),
-
+            extra = " gte_1d=%s to_deliver_eq_1d=%s" % (
                 r0.get("lm_hub_backlog_gte_1d_order_qty_td"),
-
                 r0.get("lm_hub_to_deliver_backlog_eq_1d_order_qty_td"),
-
-                d0_note,
-
+            )
+        elif rows and api_key == "backlog_d0":
+            r0 = rows[0]
+            extra = " backlog_d0=%s delivered=%s drivers=%s" % (
+                r0.get("backlog_d0"), r0.get("lm_hub_fleet_delivered_order_qty_eod"),
+                r0.get("lm_hub_total_driver_qty_eod"),
             )
 
         elif rows and api_key == "delivery_progress":
@@ -4104,15 +3902,13 @@ def run_api(api_key, hubs, workers, out_path):
 
             extra = (
 
-                " scheduled=%s present=%s late=%s FTE=%s OS=%s BPO=%s att_pct=%s"
+                " scheduled=%s present=%s FTE=%s OS=%s BPO=%s att_pct=%s"
 
                 % (
 
                     r0.get("scheduled_count"),
 
                     r0.get("present_count"),
-
-                    r0.get("late_count"),
 
                     r0.get("fte_count"),
 
@@ -4190,7 +3986,7 @@ def run_api(api_key, hubs, workers, out_path):
 
 
 
-    # backlog and delivery_progress: exact allowlists; order_volume keeps response fields.
+    # LM retains response fields except the explicitly removed columns.
 
     header_map = None
 
@@ -4199,6 +3995,10 @@ def run_api(api_key, hubs, workers, out_path):
         allowed_metrics = BACKLOG_KEY_METRICS
 
         header_map = BACKLOG_CSV_HEADERS
+
+    elif api_key == "backlog_d0":
+
+        allowed_metrics = BACKLOG_D0_METRICS
 
     elif api_key == "delivery_progress":
 
@@ -4218,9 +4018,39 @@ def run_api(api_key, hubs, workers, out_path):
 
     _cols, row_n = write_csv(
 
-        out_path, results, allowed_metrics=allowed_metrics, header_map=header_map
+        out_path, results, allowed_metrics=allowed_metrics, header_map=header_map,
+        excluded_metrics=ORDER_VOLUME_EXCLUDED_METRICS if api_key == "order_volume" else ()
 
     )
+
+    if api_key == "roster":
+        shift_results = [dict(item, rows=[shift for row in item.get("rows") or []
+                                         for shift in row.get("_shift_rows") or [] if attendance_events.visible_shift(shift)])
+                         for item in ok_items]
+        shift_path = roster_shifts_path(out_path)
+        _, shift_n = write_csv(shift_path, shift_results, allowed_metrics=ROSTER_EVENT_SHIFT_METRICS)
+        print("Roster shifts: rows=%d | file=%s" % (shift_n, shift_path), flush=True)
+        review = [dict(detail, station_name=item.get("station_name") or detail.get("station_name", ""))
+                  for item in ok_items for row in item.get("rows") or [] for detail in row.get("_review_rows") or []]
+        review_path = out_path.with_name(out_path.stem + "_unresolved.csv")
+        try:
+            attendance_events.write_csv(review_path, review, attendance_events.REVIEW_COLUMNS)
+        except PermissionError:
+            review_path = review_path.with_name(review_path.stem + datetime.now(TZ).strftime("_%Y%m%d_%H%M%S") + review_path.suffix)
+            attendance_events.write_csv(review_path, review, attendance_events.REVIEW_COLUMNS)
+            print("Roster review file is open; saved a new copy instead.", flush=True)
+        print("Roster unresolved: rows=%d | file=%s" % (len(review), review_path), flush=True)
+        for kind, key, columns in (("staff", "_staff_rows", attendance_events.STAFF_COLUMNS),
+                                   ("debug", "_debug_rows", attendance_events.DEBUG_COLUMNS)):
+            side_results = [dict(item, rows=[detail for row in item.get("rows") or []
+                                             for detail in row.get(key) or []]) for item in ok_items]
+            metrics = tuple(k for k in columns if k not in ("station_id", "station_name", "fetched_at"))
+            side_path = out_path.with_name(out_path.stem + "_" + kind + out_path.suffix)
+            write_csv(side_path, side_results, allowed_metrics=metrics)
+        partial_count = sum(bool(item.get("partial")) for item in ok_items)
+        if partial_count:
+            print("Roster: %s hub(s) have incomplete API2 detail; see debug CSV" % partial_count, flush=True)
+
 
     print(
 
@@ -4232,7 +4062,8 @@ def run_api(api_key, hubs, workers, out_path):
 
     )
 
-    return len(ok_items), len(skip_items), row_n
+    partial_count = sum(bool(item.get("partial")) for item in ok_items)
+    return len(ok_items) - partial_count, len(skip_items) + partial_count, row_n
 
 
 
@@ -4280,7 +4111,7 @@ def parse_args(argv=None):
 
         help=(
 
-            "order_volume,backlog,delivery_progress,fm_order_volume,roster "
+            "order_volume,backlog,backlog_d0,delivery_progress,fm_order_volume,roster "
 
             "| all (mac dinh: order_volume,backlog). Alias: event_list=roster"
 
@@ -4310,9 +4141,9 @@ def parse_args(argv=None):
 
         help=(
 
-            "Per-API hub workers (default 4). Roster uses up to %s workers and "
+            "Per-API hub workers (default 4). Roster event/detail APIs use up to %s workers; "
 
-            "calendar POSTs are globally rate-limited; higher values are accepted "
+            "higher values are accepted "
 
             "for non-roster APIs."
 
@@ -4366,7 +4197,7 @@ def parse_args(argv=None):
 
             "roster only: day start unix (Asia/Saigon midnight). "
 
-            "Default: TODAY midnight. Calendar uses from=to=this value."
+            "Default: TODAY midnight. Includes previous-day shifts ending after this midnight."
 
         ),
 
@@ -4382,7 +4213,7 @@ def parse_args(argv=None):
 
         help=(
 
-            "roster only: attendance end_time unix. "
+            "Legacy option; event API reads the day selected by --date-from. "
 
             "Default: end of TODAY (23:59:59 Asia/Saigon)."
 
@@ -4398,9 +4229,14 @@ def parse_args(argv=None):
 
         default=0,
 
-        help="roster only: ops_calendar_list agency_id (mac dinh 0 = all agencies; 9 = in-house)",
+        help="Legacy option; event API always uses all agencies for the selected hub",
 
     )
+
+    p.add_argument("--roster-no-cache", action="store_true",
+                   help="Roster always fetches live without cache; accepted for compatibility")
+    p.add_argument("--roster-refresh-cache", action="store_true",
+                   help="Legacy option; roster always fetches live without cache")
 
     p.add_argument(
 
@@ -4412,7 +4248,7 @@ def parse_args(argv=None):
 
             "Overwrite this Google Spreadsheet ID after selected API CSV writes "
 
-            "(named D0 tabs; order_volume and fm_order_volume share Order Volume D0). "
+            "(named D0 tabs; LM and FM volume use separate tabs). "
 
             "Default: env LM_HUB_GOOGLE_SHEET_ID / GOOGLE_SHEET_ID or "
 
@@ -4471,8 +4307,11 @@ def main(argv=None):
     _configure_stdio()
 
     global _COOKIE_FILE, _ROSTER_DATE_FROM, _ROSTER_DATE_TO, _ROSTER_AGENCY_ID
+    global _ROSTER_EVENTS_NO_CACHE, _ROSTER_EVENTS_REFRESH_CACHE
 
     args = parse_args(argv)
+    _ROSTER_EVENTS_NO_CACHE = args.roster_no_cache
+    _ROSTER_EVENTS_REFRESH_CACHE = args.roster_refresh_cache
 
     workers = max(1, int(args.workers or 4))
 
@@ -4582,21 +4421,15 @@ def main(argv=None):
 
         print(
 
-            "Roster window: agency_id=%s day=%s (%s) att_end=%s (%s) "
+            "Roster report day=%s (%s) | includes previous overnight shifts | event_type=2 "
 
-            "[override: --date-from/--date-to/--agency-id]"
+            "[override: --date-from]"
 
             % (
-
-                _ROSTER_AGENCY_ID,
 
                 _ROSTER_DATE_FROM,
 
                 _unix_to_iso_saigon(_ROSTER_DATE_FROM),
-
-                _ROSTER_DATE_TO,
-
-                _unix_to_iso_saigon(_ROSTER_DATE_TO),
 
             ),
 
@@ -4695,7 +4528,7 @@ def main(argv=None):
 
 
     # After all API CSVs exist: overwrite named Google Sheet tabs sequentially.
-    # order_volume and fm_order_volume share one combined tab (Order Volume D0).
+    # LM and FM volume are written to separate tabs.
     # Local CSV always remains. Soft-fail per API so a creds/share issue does
     # not discard a successful export.
     if not bool(getattr(args, "no_google_sheet", False)):
@@ -4709,53 +4542,10 @@ def main(argv=None):
             and api_results.get(api_key, (0, 0, 0))[2] > 0
             and Path(out_paths[api_key]).is_file()
         ]
-        volume_selected = any(api_key in VOLUME_API_KEYS for api_key in apis)
-        combined_path = None
-        if volume_selected:
-            suffix = args.out_suffix or ""
-            ov_path = Path(
-                out_paths.get("order_volume")
-                or resolve_out_path("order_volume", out_dir, suffix)
-            )
-            fm_path = Path(
-                out_paths.get("fm_order_volume")
-                or resolve_out_path("fm_order_volume", out_dir, suffix)
-            )
-            dest = combined_volume_csv_path(out_dir, suffix)
-            if ov_path.is_file() or fm_path.is_file():
-                try:
-                    combined_rows = write_combined_order_volume_csv(
-                        ov_path if ov_path.is_file() else None,
-                        fm_path if fm_path.is_file() else None,
-                        dest,
-                    )
-                    combined_path = dest
-                    print(
-                        "Combined order volume: rows=%d -> %s (ov=%s fm=%s)"
-                        % (
-                            combined_rows,
-                            dest,
-                            ov_path if ov_path.is_file() else "missing",
-                            fm_path if fm_path.is_file() else "missing",
-                        ),
-                        flush=True,
-                    )
-                except Exception as exc:
-                    combined_path = None
-                    print(
-                        "Combined order volume CSV FAILED "
-                        "(volume sheet skip): %s" % exc,
-                        flush=True,
-                    )
-            else:
-                print(
-                    "Combined order volume SKIP: neither CSV exists (%s, %s)"
-                    % (ov_path, fm_path),
-                    flush=True,
-                )
+        if "roster" in apis_with_csv and api_results["roster"][1] > 0:
+            apis_with_csv.remove("roster")
+            print("Google Sheet SKIP roster: incomplete hub/API2 data; existing Roster tabs kept. See local debug CSV.", flush=True)
         sheet_targets = list(apis_with_csv)
-        if combined_path is not None and Path(combined_path).is_file():
-            sheet_targets.append("order_volume+fm_order_volume")
         if sheet_targets and cred_resolved is None:
             print(
                 "Google Sheet SKIP: no credentials JSON found "
@@ -4775,6 +4565,13 @@ def main(argv=None):
                         spreadsheet_id=sheet_id,
                         credentials_path=creds,
                     )
+                    if api_key == "roster":
+                        tab = SHIFT_TAB
+                        push_csv_to_tab(
+                            roster_shifts_path(csv_path), SHIFT_TAB,
+                            spreadsheet_id=sheet_id, credentials_path=creds,
+                            migrate_legacy=False,
+                        )
                 except GoogleSheetsError as exc:
                     print(
                         "Google Sheet FAILED tab=%r api=%s (local CSV kept): %s"
@@ -4785,27 +4582,6 @@ def main(argv=None):
                     print(
                         "Google Sheet FAILED unexpected tab=%r api=%s "
                         "(local CSV kept): %s" % (tab, api_key, exc),
-                        flush=True,
-                    )
-            if combined_path is not None and Path(combined_path).is_file():
-                try:
-                    push_csv_to_tab(
-                        combined_path,
-                        tab_title=COMBINED_VOLUME_TAB,
-                        spreadsheet_id=sheet_id,
-                        credentials_path=creds,
-                    )
-                except GoogleSheetsError as exc:
-                    print(
-                        "Google Sheet FAILED tab=%r api=%s (local CSV kept): %s"
-                        % (COMBINED_VOLUME_TAB, "order_volume+fm_order_volume", exc),
-                        flush=True,
-                    )
-                except Exception as exc:
-                    print(
-                        "Google Sheet FAILED unexpected tab=%r api=%s "
-                        "(local CSV kept): %s"
-                        % (COMBINED_VOLUME_TAB, "order_volume+fm_order_volume", exc),
                         flush=True,
                     )
         else:

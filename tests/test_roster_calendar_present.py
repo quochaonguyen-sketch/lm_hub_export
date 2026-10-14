@@ -20,19 +20,19 @@ class RosterCalendarDayTests(unittest.TestCase):
         if expect_mid.year == 2026 and expect_mid.month == 10 and expect_mid.day == 2:
             self.assertEqual(mid, 1790874000)
 
-    def test_build_request_body_calendar_uses_today_midnight_both_ends(self):
+    def test_build_request_body_event_current_day(self):
         mid, end = m.default_roster_date_range()
         m._ROSTER_DATE_FROM = mid
         m._ROSTER_DATE_TO = end
         m._ROSTER_AGENCY_ID = 0
         body = m.build_request_body("roster", 166)
-        self.assertEqual(body["agency_id"], 0)
+        self.assertEqual(body["event_type"], 2)
         self.assertEqual(body["station_id"], 166)
-        self.assertEqual(body["range_start_time"], mid)
-        self.assertEqual(body["range_end_time"], mid)  # midnight, NOT end-of-day
-        self.assertNotEqual(body["range_end_time"], end)
+        self.assertEqual(body["event_date_from"], mid)
+        self.assertEqual(body["event_date_to"], mid)  # midnight, NOT end-of-day
+        self.assertNotEqual(body["event_date_to"], end)
         if mid != 1790874000:
-            self.assertNotEqual(body["range_start_time"], 1790874000)
+            self.assertNotEqual(body["event_date_from"], 1790874000)
 
 
 class RosterScheduledPresentTests(unittest.TestCase):

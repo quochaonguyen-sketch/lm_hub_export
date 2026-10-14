@@ -59,17 +59,23 @@ class LauncherWindow:
         self.cookie_stamp = object()
         self.controls = []
         self.root.title("SPX · Cookie launcher")
-        self.root.geometry("1120x820")
-        self.root.minsize(1000, 760)
+        self.root.geometry("1120x780")
+        self.root.minsize(980, 640)
         self.root.configure(bg=BG)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.interval = tk.StringVar(value=f"{defaults.interval_min:g}")
+        self.daily_all_at = tk.StringVar(value=defaults.daily_all_at or "off")
         self.refresh = tk.StringVar(value=f"{defaults.refresh_before_min:g}")
         self.mode = tk.StringVar(value="once" if defaults.once else "repeat")
         self.immediate = tk.BooleanVar(value=not defaults.start_delayed)
         self.no_export = tk.BooleanVar(value=defaults.no_export)
         self.apis = {key: tk.BooleanVar(value=key in cl.parse_apis(defaults.apis).split(","))
                      for key in cl.API_OPTIONS}
+        self.api_intervals = {key: tk.StringVar(value=f"{minutes:g}")
+                              for key, minutes in cl.task_intervals(defaults).items()}
+        self.api_next = {key: tk.StringVar(value="—") for key in cl.API_OPTIONS}
+        self.task_due = {}
+        self.active_task = None
         self.state_text = tk.StringVar(value="Sẵn sàng")
         self.error_text = tk.StringVar()
         self.last_text = tk.StringVar(value="Chưa chạy lần nào")
@@ -98,8 +104,8 @@ class LauncherWindow:
                         font=("Segoe UI", 10), padding=2)
         style.map("TCheckbutton", background=[("active", "#edf6f4")])
         style.configure("TRadiobutton", background=SURFACE, font=("Segoe UI", 10), padding=3)
-        style.configure("TEntry", padding=7, font=("Segoe UI", 11))
-        style.configure("TButton", font=("Segoe UI", 10, "bold"), padding=(14, 9),
+        style.configure("TEntry", padding=4, font=("Segoe UI", 10))
+        style.configure("TButton", font=("Segoe UI", 10, "bold"), padding=(12, 6),
                         background="#e7edef", foreground=INK, borderwidth=0)
         style.map("TButton", background=[("active", "#d7e3e6")],
                   foreground=[("disabled", "#8b999f")])
@@ -114,34 +120,69 @@ class LauncherWindow:
 
     def _layout(self):
         outer = tk.Frame(self.root, bg=BG)
-        outer.pack(fill="both", expand=True, padx=24, pady=18)
+        outer.pack(fill="both", expand=True, padx=18, pady=12)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(2, weight=3, minsize=140)
+        outer.rowconfigure(5, weight=2, minsize=90)
         header = tk.Frame(outer, bg=BG)
-        header.pack(fill="x", pady=(0, 12))
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         tk.Label(header, text="SPX  /  VẬN HÀNH DỮ LIỆU", bg=BG, fg=ACCENT,
                  font=("Segoe UI", 10, "bold")).pack(anchor="w")
         tk.Label(header, text="Cookie launcher", bg=BG, fg=INK,
-                 font=("Segoe UI", 24, "bold")).pack(side="left")
+                 font=("Segoe UI", 18, "bold")).pack(side="left")
         tk.Label(header, textvariable=self.state_text, bg="#dcece8", fg=ACCENT,
-                 font=("Segoe UI", 11, "bold"), padx=16, pady=9).pack(side="right", pady=6)
+                 font=("Segoe UI", 10, "bold"), padx=12, pady=5).pack(side="right", pady=3)
 
         metrics = tk.Frame(outer, bg=BG)
-        metrics.pack(fill="x", pady=(0, 12))
+        metrics.grid(row=1, column=0, sticky="ew", pady=(0, 8))
         for i in range(3):
             metrics.columnconfigure(i, weight=1, uniform="metrics")
         cards = [("Cookie còn hạn", self.count_text, self.count_detail),
                  ("Phiên SPX còn lại", self.session_text, self.session_detail),
                  ("Lần chạy tiếp theo", self.next_text, self.last_text)]
         for i, (title, value, detail) in enumerate(cards):
-            card = self.panel(metrics, 0, i, padx=(0 if i == 0 else 8, 0))
-            ttk.Label(card, text=title, style="Muted.TLabel").pack(anchor="w")
-            ttk.Label(card, textvariable=value, font=("Consolas", 22, "bold")).pack(anchor="w", pady=(7, 5))
-            ttk.Label(card, textvariable=detail, style="Muted.TLabel", wraplength=285).pack(anchor="w")
+            card = ttk.Frame(metrics, padding=(10, 8))
+            card.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 8, 0))
+            ttk.Label(card, text=title, style="Muted.TLabel", font=("Segoe UI", 9)).pack(anchor="w")
+            ttk.Label(card, textvariable=value, font=("Consolas", 16, "bold")).pack(anchor="w", pady=(3, 2))
+            detail_label = ttk.Label(card, textvariable=detail, style="Muted.TLabel", font=("Segoe UI", 8),
+                                     wraplength=270)
+            detail_label.pack(anchor="w")
+            card.bind("<Configure>", lambda event, label=detail_label:
+                      label.configure(wraplength=max(120, event.width-20)))
 
-        settings = tk.Frame(outer, bg=BG)
-        settings.pack(fill="x", pady=(0, 8))
+        settings_area = tk.Frame(outer, bg=BG)
+        settings_area.grid(row=2, column=0, sticky="nsew", pady=(0, 8))
+        settings_area.columnconfigure(0, weight=1)
+        settings_area.rowconfigure(0, weight=1)
+        self.settings_canvas = tk.Canvas(settings_area, bg=BG, highlightthickness=0, height=280)
+        self.settings_canvas.grid(row=0, column=0, sticky="nsew")
+        settings_scroll = ttk.Scrollbar(settings_area, orient="vertical", command=self.settings_canvas.yview)
+        settings_scroll.grid(row=0, column=1, sticky="ns")
+        self.settings_canvas.configure(yscrollcommand=settings_scroll.set)
+        settings = tk.Frame(self.settings_canvas, bg=BG)
+        settings_window = self.settings_canvas.create_window((0, 0), window=settings, anchor="nw")
+        settings.bind("<Configure>", lambda event: self.settings_canvas.configure(
+            scrollregion=self.settings_canvas.bbox("all")))
+        def resize_settings(event):
+            self.settings_canvas.itemconfigure(settings_window, width=event.width)
+            stacked = event.width < schedule.winfo_reqwidth() + api_panel.winfo_reqwidth() + 8
+            schedule.grid_configure(row=0, column=0, padx=(0, 0 if stacked else 8), pady=(0, 8 if stacked else 0))
+            api_panel.grid_configure(row=1 if stacked else 0, column=0 if stacked else 1)
+            settings.columnconfigure(1, weight=0 if stacked else 1, uniform="" if stacked else "settings")
+            settings.columnconfigure(0, weight=1, uniform="" if stacked else "settings")
+        self.settings_canvas.bind("<Configure>", resize_settings)
+        def scroll_settings(event):
+            if event.delta:
+                self.settings_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+                return "break"
+        self.root.bind("<MouseWheel>", lambda event: scroll_settings(event)
+                       if str(event.widget).startswith(str(settings)) or event.widget == self.settings_canvas else None,
+                       add="+")
         settings.columnconfigure(0, weight=1, uniform="settings")
         settings.columnconfigure(1, weight=1, uniform="settings")
         schedule = self.panel(settings, 0, 0, padx=(0, 8))
+        schedule.configure(padding=10)
         ttk.Label(schedule, text="01  Lịch chạy", style="Title.TLabel").pack(anchor="w", pady=(0, 8))
         modes = ttk.Frame(schedule)
         modes.pack(fill="x")
@@ -153,28 +194,41 @@ class LauncherWindow:
         fields = ttk.Frame(schedule)
         fields.pack(fill="x")
         for row, (label, variable) in enumerate([
-                ("Lặp mỗi (phút)", self.interval), ("Làm mới khi còn dưới (phút)", self.refresh)]):
+                ("Kiểm tra cookie riêng (phút)", self.interval), ("Làm mới khi còn dưới (phút)", self.refresh),
+                ("Chạy tất cả mỗi ngày (giờ VN)", self.daily_all_at)]):
             ttk.Label(fields, text=label).grid(row=row, column=0, sticky="w", pady=5)
-            entry = ttk.Entry(fields, textvariable=variable, width=8)
+            entry = ttk.Entry(fields, textvariable=variable, width=6)
             entry.grid(row=row, column=1, padx=(18, 0), pady=5)
             self.controls.append(entry)
         ttk.Label(schedule, text="Bỏ chọn chạy ngay để đợi đủ chu kỳ trước lượt đầu.\n"
-                  "Chu kỳ tính từ lúc bắt đầu mỗi lượt; các lượt không chồng nhau.",
+                  "Mỗi tác vụ giữ chu kỳ riêng. Thêm lượt chạy tất cả lúc 23:30 mỗi ngày.\n"
+                  "Nhập HH:MM hoặc off để tắt; chỉ áp dụng chế độ Chạy lặp.",
                   style="Muted.TLabel", font=("Segoe UI", 9), wraplength=440).pack(anchor="w", pady=(8, 0))
         api_panel = self.panel(settings, 0, 1)
+        api_panel.configure(padding=10)
         api_header = ttk.Frame(api_panel)
         api_header.pack(fill="x", pady=(0, 8))
         ttk.Label(api_header, text="02  API cần chạy", style="Title.TLabel").pack(side="left")
         select = ttk.Button(api_header, text="Chọn tất cả", command=self.select_all)
         select.pack(side="right")
         self.controls.append(select)
-        for key, (label, description) in cl.API_OPTIONS.items():
-            self.check(api_panel, f"{label}   ·   {key}", self.apis[key]).pack(anchor="w")
+        task_rows = ttk.Frame(api_panel)
+        task_rows.pack(fill="x")
+        ttk.Label(task_rows, text="Tác vụ", style="Muted.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(task_rows, text="Phút", style="Muted.TLabel").grid(row=0, column=1)
+        ttk.Label(task_rows, text="Lượt kế", style="Muted.TLabel").grid(row=0, column=2)
+        task_rows.columnconfigure(0, weight=1)
+        for row, (key, (label, description)) in enumerate(cl.API_OPTIONS.items(), 1):
+            self.check(task_rows, label, self.apis[key]).grid(row=row, column=0, sticky="w", pady=1)
+            entry = ttk.Entry(task_rows, textvariable=self.api_intervals[key], width=5)
+            entry.grid(row=row, column=1, padx=6, pady=1)
+            self.controls.append(entry)
+            ttk.Label(task_rows, textvariable=self.api_next[key], font=("Consolas", 10)).grid(row=row, column=2)
         self.check(api_panel, "Chỉ kiểm tra / làm mới cookie", self.no_export).pack(anchor="w", pady=(8, 0))
         ttk.Label(api_panel, textvariable=self.selection_text, style="Muted.TLabel").pack(anchor="w", pady=(5, 0))
 
         actions = tk.Frame(outer, bg=BG)
-        actions.pack(fill="x", pady=(0, 6))
+        actions.grid(row=3, column=0, sticky="ew", pady=(0, 6))
         self.start_button = ttk.Button(actions, text="Bắt đầu", style="Primary.TButton", command=self.start)
         self.start_button.pack(side="left")
         self.now_button = ttk.Button(actions, text="Chạy ngay lượt kế", command=self.run_now, state="disabled")
@@ -184,19 +238,19 @@ class LauncherWindow:
         ttk.Button(actions, text="Mở output", command=lambda: self.open_path(cl.LOG_FILE.parent)).pack(side="right")
         ttk.Button(actions, text="Mở log", command=lambda: self.open_path(cl.LOG_FILE)).pack(side="right", padx=8)
         tk.Label(outer, textvariable=self.error_text, bg=BG, fg="#ad4535",
-                 anchor="w", font=("Segoe UI", 10), wraplength=1020).pack(fill="x", pady=(0, 6))
+                 anchor="w", font=("Segoe UI", 10), wraplength=1020).grid(row=4, column=0, sticky="ew", pady=(0, 4))
         tk.Label(outer, text="Hạn cookie lấy từ file; hiệu lực phiên được xác nhận khi kiểm tra API."
                  "  •  Cookie tự làm mới qua Chrome SPX riêng.", bg=BG, fg=MUTED,
-                 font=("Segoe UI", 9)).pack(side="bottom", anchor="w", pady=(10, 0))
+                 font=("Segoe UI", 8), wraplength=1000).grid(row=6, column=0, sticky="w", pady=(6, 0))
         log_panel = ttk.Frame(outer, padding=12)
-        log_panel.pack(fill="both", expand=True)
+        log_panel.grid(row=5, column=0, sticky="nsew")
         log_header = ttk.Frame(log_panel)
         log_header.pack(fill="x", pady=(0, 9))
         ttk.Label(log_header, text="Nhật ký hoạt động", style="Title.TLabel").pack(side="left")
         ttk.Label(log_header, text="Cập nhật trực tiếp", style="Muted.TLabel").pack(side="right")
         log_body = ttk.Frame(log_panel)
         log_body.pack(fill="both", expand=True)
-        self.log_text = tk.Text(log_body, height=7, bg="#f5f8f9", fg=INK, relief="flat",
+        self.log_text = tk.Text(log_body, height=4, bg="#f5f8f9", fg=INK, relief="flat",
                                 font=("Consolas", 10), wrap="word", padx=10, pady=8,
                                 state="disabled", highlightthickness=1, highlightbackground="#dee7ea")
         scroll = ttk.Scrollbar(log_body, command=self.log_text.yview)
@@ -223,19 +277,24 @@ class LauncherWindow:
             return
         try:
             interval = cl.positive_minutes(self.interval.get())
+            daily_all_at = cl.parse_daily_time(self.daily_all_at.get())
             refresh = float(self.refresh.get())
             if not math.isfinite(refresh) or refresh < 0:
                 raise ValueError("Ngưỡng làm mới phải là số không âm.")
             chosen = ",".join(key for key, variable in self.apis.items() if variable.get())
+            intervals = {key: cl.positive_minutes(self.api_intervals[key].get())
+                         for key, variable in self.apis.items() if variable.get()}
             if not self.no_export.get() and not chosen:
                 raise ValueError("Chọn ít nhất một API hoặc chọn chỉ kiểm tra cookie.")
         except (ValueError, argparse.ArgumentTypeError):
-            self.error_text.set("Kiểm tra cấu hình: chu kỳ từ 1 phút, ngưỡng làm mới không âm và chọn ít nhất một API.")
+            self.error_text.set("Kiểm tra cấu hình: chu kỳ từ 1 phút, giờ HH:MM hoặc off, ngưỡng làm mới không âm và chọn API.")
             return
         args = argparse.Namespace(**vars(self.defaults))
         args.interval_min = interval
         args.refresh_before_min = refresh
         args.apis = chosen or "all"
+        args.api_intervals = intervals
+        args.daily_all_at = daily_all_at
         args.no_export = self.no_export.get()
         args.once = self.mode.get() == "once"
         args.start_delayed = not self.immediate.get()
@@ -245,6 +304,8 @@ class LauncherWindow:
         args.run_now_event = self.run_now_event
         args.status_callback = lambda phase, details: self.events.put((phase, details))
         self.error_text.set("")
+        self.task_due = {}
+        self.active_task = None
         self.state_text.set("Đang khởi động")
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
@@ -291,6 +352,8 @@ class LauncherWindow:
             self.error_text.set(f"Không mở được {path.name}: {exc}")
 
     def handle_event(self, phase, data):
+        if isinstance(data, dict) and "task_due" in data:
+            self.task_due = data["task_due"]
         if phase == "log":
             at_bottom = self.log_text.yview()[1] >= 0.99
             self.log_text.configure(state="normal")
@@ -301,7 +364,8 @@ class LauncherWindow:
                 self.log_text.see("end")
             self.log_text.configure(state="disabled")
         elif phase == "finished":
-            self.last_text.set(f"Lượt {data['at']} · " + ("Thành công" if data["ok"] else "Chưa hoàn tất"))
+            self.active_task = None
+            self.last_text.set(f"{data.get('task', 'Lượt')} {data['at']} · " + ("Thành công" if data["ok"] else "Chưa hoàn tất"))
             if not data["ok"]:
                 self.error_text.set("Lượt chạy chưa hoàn tất. Xem nhật ký để biết lỗi cookie, mạng hoặc export.")
         elif phase == "error":
@@ -309,6 +373,8 @@ class LauncherWindow:
         elif phase == "done":
             self.phase = "idle"
             self.due = None
+            self.task_due = {}
+            self.active_task = None
             self.state_text.set({0: "Hoàn tất", 130: "Đã dừng", 3: "Launcher khác đang chạy"}.get(data, "Cần kiểm tra"))
             if data == 3:
                 self.error_text.set("Một launcher khác đang chạy. Dừng cửa sổ đó trước khi bắt đầu tại đây.")
@@ -320,9 +386,11 @@ class LauncherWindow:
         else:
             self.phase = phase
             self.due = data.get("due")
+            if phase == "task_started":
+                self.active_task = data["task"]
             labels = {"waiting": "Đang chờ lịch", "check": "Đang kiểm tra cookie",
                       "refresh": "Đang làm mới cookie", "login": "Cần đăng nhập SPX",
-                      "export": "Đang xuất dữ liệu"}
+                      "export": "Đang xuất dữ liệu", "task_started": "Đang chạy tác vụ"}
             if not self.stop_event.is_set():
                 self.state_text.set(labels.get(phase, phase))
             self.now_button.configure(state="normal" if phase == "waiting" and not self.stop_event.is_set() else "disabled")
@@ -361,6 +429,14 @@ class LauncherWindow:
             self.session_detail.set("Hết hạn " + cl._dt.datetime.fromtimestamp(expiry).strftime("%d/%m · %H:%M:%S"))
         self.next_text.set(duration(self.due - time.monotonic()) if self.due is not None
                            else "Đang chạy" if self.phase != "idle" else "Chưa đặt lịch")
+        for key, variable in self.api_next.items():
+            if key == self.active_task or self.active_task == "all":
+                variable.set("Đang chạy")
+            elif key in self.task_due:
+                remaining = self.task_due[key] - time.monotonic()
+                variable.set(duration(remaining) if remaining > 0 else "Đến lượt")
+            else:
+                variable.set("—")
         self.root.after(200, self.tick)
 
 

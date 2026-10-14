@@ -501,3 +501,266 @@ Tổng hợp lại từ raw file mà không gọi API (chọn cùng ngày/hub đ
 ```bat
 py -3.14 export_attendance_history.py --from-raw output\attendance\2026-09-05_2026-10-04\raw_attendance.jsonl --date-from 2026-09-05 --date-to 2026-10-04 --out-dir output\attendance\rebuild
 ```
+
+## Backlog cuối ngày theo hub
+
+Chạy `export_backlog_eod.bat` hoặc:
+
+```bat
+py -3.14 export_backlog_eod.py --workers 4
+```
+
+File riêng dùng danh sách `data/hubs.csv` và cookie hiện có, hỗ trợ `--hubs`,
+`--cookie-file`, `--workers`, `--retries`, `--out-dir`.
+Mỗi hub gọi hai API với body `{"is_all": 0, "station_id": <hub ID>}`:
+
+- `operation__lm_operation_progress__10m_v4`: lấy duy nhất chỉ số
+  `lm_hub_total_forward_inbound_lt_hub_cot_order_qty_eod`.
+- `operation__lm_backlog__10m_v3`: cộng đúng bảy trường
+  `lm_hub_to_deliver_backlog_eq_1d_order_qty_td` đến `eq_6d` và `gte_7d`.
+
+`backlog_d_minus_1` = tổng bảy nhóm tuổi đơn trên.
+`backlog_eod_total` = `backlog_d_minus_1` + inbound EOD.
+Ví dụ mẫu: `49 + 40 + 6 + 7 + 8 + 7 + 414 = 531`; tổng cuối ngày `531 + 2780 = 3311`.
+Không cộng thêm nhóm leg, return, transfer hoặc tổng gte_1d (tránh đếm trùng).
+Mặc định dùng `lm_hub` theo mẫu; `--backlog-prefix lm_in_hub` chỉ dùng khi chủ động
+muốn đổi nhóm chỉ số, không tự chuyển nhóm khi thiếu trường.
+
+Kết quả ở `output/backlog_eod/<thời điểm chạy>/backlog_eod.csv`, mỗi hub một dòng,
+gồm bảy nhóm tuổi đơn, hai thành phần, tổng và trạng thái lỗi.
+`raw_responses.jsonl` lưu phản hồi hai API để đối chiếu. Thiếu/null chỉ số hoặc hub
+không khớp sẽ để trống tổng và báo lỗi, không thay bằng 0. Exit 0 nếu tất cả hub
+đầy đủ, 1 nếu có hub lỗi, 2 nếu lỗi cookie.
+
+Đây là snapshot tại thời điểm chạy của hai API 10 phút; muốn chốt cuối ngày cần chạy
+vào thời điểm chốt. D-1 ở đây là tuổi backlog từ 1 ngày trở lên, không phải truy vấn
+lịch sử ngày hôm qua. Hai API có thể có thời điểm cập nhật khác nhau; CSV lưu
+`operation_update_at` và `backlog_update_at` để kiểm tra.
+
+Backlog EOD hiện xuất CSV chính và Google Sheets chỉ gồm 5 cột:
+`station_id`, `station_name`, `fetched_at`, `total_backlog_d0`, `inbound`.
+`total_backlog_d0` là tổng backlog cuối ngày theo công thức trên.
+Chi tiết phục vụ đối chiếu lưu riêng trong `backlog_eod_details.csv` và raw JSONL.
+Script tự ghi đè tab `Backlog EOD` sau khi tất cả hub lấy dữ liệu đầy đủ,
+dùng cấu hình Google Sheets/credentials hiện có. Có thể chỉ định
+`--google-sheet-id ID --google-credentials PATH --google-sheet-tab "Backlog EOD"`.
+`--no-google-sheet` chỉ xuất file local. Nếu có hub lỗi, lượt đó không đẩy Sheets.
+File delivered đã có trên Sheets không cần đọc lại cho lượt xuất backlog này.
+
+## Lịch sử DTC nhiều ngày
+
+`export_dtc_history.py` đọc delivered từ Google Sheets, lấy snapshot backlog mới
+bằng API forecast + backlog, tính DTC và append vào tab `DTC History`.
+
+```bat
+py -3.14 export_dtc_history.py --google-sheet-id YOUR_SHEET_ID --delivered-tab "TEN_TAB_DELIVERED"
+```
+
+Cũng có thể đặt `DTC_GOOGLE_SHEET_ID` và `DTC_DELIVERED_TAB` trong môi trường để
+chạy `export_dtc_history.bat` không cần nhập lại. Không tự đọc `.env`.
+Google credentials dùng cấu hình hiện có hoặc `--google-credentials PATH`.
+Tab delivered phải có header `Date`, `Hub Name`, `#Delivered`; ngày dạng ISO
+`YYYY-MM-DD` hoặc `DD/MM/YYYY`. Dùng 14 ngày có delivered gần nhất trước ngày snapshot,
+không coi giá trị trống là 0. Hub thiếu delivered để trống DTC và ghi lý do trong report local.
+
+Mỗi snapshot gồm `snapshot_id`, ngày, hub ID/tên, thời gian fetch, backlog D-1,
+inbound, tổng backlog, khoảng ngày delivered, số ngày, tổng/trung bình delivered và DTC.
+Lịch sử được append theo lô, không xóa dòng cũ. Chạy lại cùng snapshot và cùng kết quả
+sẽ bỏ qua cặp `snapshot_id`/hub ID đã có; snapshot mới được append thêm.
+Chỉ chạy một tiến trình ghi lịch sử tại một thời điểm; kiểm tra trùng trên Sheets
+không phải giao dịch đồng thời giữa nhiều máy.
+
+CSV + report local nằm trong `output/dtc_history/<thời điểm chạy>`.
+Để replay file cũ không gọi mạng:
+
+```bat
+py -3.14 export_dtc_history.py --backlog output\backlog_eod\TIMESTAMP\backlog_eod.csv --delivered-csv "1. Database back-end - Delivered 14d.csv" --no-google-sheet
+```
+
+`--backlog` dùng lại snapshot đã lưu; nếu có `backlog_eod_details.csv` thì tự chọn
+file chi tiết. `--history-tab` đổi tên tab đích. Nếu header tab lịch sử không khớp,
+script báo lỗi và giữ nguyên dữ liệu; hãy chọn tab mới trống.
+
+## FM hub riêng
+
+Chạy `export_fm_hubs.bat` hoặc `py -3.14 export_fm_hubs.py --workers 4`.
+File mới gọi riêng `operation__fm_order_volume_hub__10m` và
+`operation__fm_order_progress_hub__10m`, ghép một dòng mỗi hub.
+Cookie và danh sách hub mặc định dùng cấu hình dự án; hỗ trợ `--hubs`,
+`--cookie-file`, `--workers`, `--out-dir`.
+
+- `pending_outbound` = `in_hub_order_qty_td`.
+- `pending_pickup` = `from_seller_pending_pickup_order_qty_td` (seller).
+- `pending_pickup_svp` = `from_svp_pending_pickup_order_qty_td`.
+- `pending_pickup_total` = `pending_pickup_order_qty_td` (API tổng).
+- `inbound`, `outbound`, `picked` lấy các trường `total_*_order_qty_eoh` từ volume.
+
+Xuất thêm pickup done, received, packed, LH packed, SOC transporting, FM side orders.
+Không cộng các stage/subtotal với nhau. Missing/null count báo lỗi, không thay bằng 0.
+API volume/progress dùng body station_id; chỉ thử thêm is_all=0 nếu retcode=-21001.
+CSV nằm ở `output/fm_hubs/<timestamp>/fm_hubs.csv`, raw giữ đầy đủ response.
+
+Xuất thêm lên tab riêng `FM Hubs D0` khi chỉ định spreadsheet đích:
+
+```bat
+py -3.14 export_fm_hubs.py --google-sheet-id YOUR_SHEET_ID
+```
+
+Có thể dùng `--google-sheet-tab` và `--google-credentials`. Có ít nhất một hub
+đầy đủ thì chỉ xuất các hub thành công vào CSV/Sheets; hub `no_data` hoặc lỗi
+bị bỏ qua, thông tin lỗi vẫn lưu trong log/raw. Lỗi xác thực SPX vẫn chặn upload và trả exit 4 để launcher
+refresh một lần. Không thực hiện migration các tab khác. Exit 0 thành công (có thể
+có hub bị bỏ qua), 1 nếu không hub nào đầy đủ hoặc xuất Sheets thất bại,
+2 lỗi cookie. Cách gọi FM cũ của `export_lm_hubs.py` vẫn được giữ để tương thích
+với launcher và báo cáo Order Volume D0 hiện có.
+
+### Launcher: tách FM / LM trên Sheets
+
+Launcher hiện chạy `export_fm_hubs.py` khi chọn mục FM: lấy volume, progress và backlog pending pickup,
+ghi volume/progress vào `FM Order Volume D0`, backlog seller vào tab riêng
+`FM Pending Pickup Backlog D0`. Mục sản lượng LM ghi `LM Order Volume D0`.
+Hai tab volume độc lập; không còn ghép vào `Order Volume D0` khi xuất dữ liệu mới.
+Tab ghép cũ được giữ nguyên để tham khảo. FM dùng `LM_HUB_FM_SHEET_ID` / `FM_SHEET_ID`
+nếu có; tiếp theo dùng cấu hình sheet order volume chung rồi sheet chung dự án.
+Nếu đang mở launcher, đóng và mở lại `cookie_launcher.bat` để nhận thay đổi.
+
+### FM: backlog pending pickup chạy chung trong launcher
+
+Chọn **FM: sản lượng, tiến độ và backlog**, rồi bấm **Bắt đầu**. Cả ba API
+chạy trong cùng lượt và theo cùng chu kỳ FM; không cần chọn thêm tác vụ.
+API backlog là `operation__fm__order_pending_from_item_backlog_hub__10m_v2`,
+gọi từng hub bằng payload `{"station_id_list": [370]}` (370 thay bằng ID hub đang lấy).
+
+Backlog xuất riêng vào `output/fm_hubs/<timestamp>/fm_pending_pickup_backlog.csv`
+và tab **FM Pending Pickup Backlog D0** trong cùng spreadsheet đích của FM.
+Tab tự tạo khi xuất thành công lần đầu. Ngoài `snapshot_date`, `station_id`,
+`station_name`, `fetched_at`, chỉ giữ đúng bốn cột backlog:
+
+- `pending_pickup_from_seller_backlog_1_2_days`
+- `pending_pickup_from_seller_backlog_3_5_days`
+- `pending_pickup_from_seller_backlog_gt_5_days`
+- `pending_pickup_from_seller_backlog`
+
+Tên cột bỏ hậu tố `_order_qty_td` của API. Ví dụ hub 370 lần lượt là 388, 14, 0, 402.
+Tổng giữ đúng giá trị API. Không xuất backlog SVP/tài xế/hub, SLA hoặc timestamp
+cập nhật API thành cột. `raw_responses.jsonl` vẫn lưu đầy đủ ba phản hồi để đối chiếu.
+Volume/progress giữ CSV `fm_hubs.csv` và tab **FM Order Volume D0**, không chứa cột backlog.
+Mỗi tab chỉ xuất hub có dữ liệu đầy đủ cho nhóm API tương ứng; lỗi backlog không
+chặn dữ liệu volume/progress và ngược lại. Thiếu/null số đơn báo lỗi, không thay bằng 0.
+Lỗi xác thực ở bất kỳ API nào vẫn chặn toàn bộ upload và làm mới cookie một lần
+qua launcher. Có thể đổi tên tab backlog bằng `--google-backlog-tab` khi chạy
+`export_fm_hubs.py`; tên phải khác tab volume.
+
+Chạy một lượt từ console:
+
+```bat
+py -3.14 cookie_launcher.py --cli --once --apis fm_order_volume
+```
+
+### Lịch riêng cho mỗi tác vụ
+
+Giao diện launcher có ô **Phút** và đếm ngược **Lượt kế** ở mỗi tác vụ.
+Mặc định `delivery_progress` chạy mỗi 15 phút, `order_volume` mỗi 30 phút;
+backlog, FM và roster theo chu kỳ mặc định 60 phút. Có thể chỉnh từng ô trước
+khi bấm Bắt đầu. Bỏ chọn tác vụ để không lên lịch cho nó.
+
+Console cũng hỗ trợ:
+
+```bat
+py -3.14 cookie_launcher.py --cli --apis order_volume,delivery_progress --api-intervals delivery_progress=15,order_volume=30
+```
+
+Chu kỳ riêng tính từ lúc tác vụ hoàn tất (kể cả lượt lỗi), không chạy chồng và không
+dồn các lượt bị trễ. Cookie được kiểm tra trước mỗi tác vụ; khi không có tác vụ đến
+hạn, vẫn có lịch kiểm tra cookie riêng theo `--interval-min`.
+Chạy ngay bắt đầu tất cả tác vụ đã chọn; **Chạy ngay lượt kế** gọi tất cả tác vụ đã
+chọn ngay và tính lại lịch của chúng. `--start-delayed` đợi đúng chu kỳ riêng
+của từng tác vụ trước lượt đầu. `--once` chạy mỗi tác vụ đã chọn đúng một lượt rồi thoát.
+
+### Nhân sự theo ca
+
+Tác vụ `roster` dùng API danh sách ca và nhân viên, xuất tổng HUB vào `Roster D0`
+và từng ca vào `Roster Shifts D0`. Cột Planned Total chỉ lấy scheduled_headcount;
+actual giữ API1, còn FTE/BPO đếm nhân viên có check-in hoặc Claim trong API2.
+Chi tiết phân loại, giờ làm và OT nằm ở mục “Roster D0: API ca và danh sách nhân viên” bên dưới.
+
+### Cột volume xuất ra Sheets
+
+FM xuất theo thứ tự: `snapshot_date`, `station_id`, `station_name`,
+`Total FM Inbound`, `Outbound`, `Picked`, `pending_outbound`,
+`pending_pickup_total`, `handover`, `progress_update_at`, `data_status`, `fetched_at`.
+`handover` lấy từ `pickup_done_order_qty_td`. Các cột chi tiết pending seller/SVP,
+received/packing/transporting, FM side orders, volume update và error không xuất
+trong bảng chính; raw/log vẫn phục vụ đối chiếu.
+
+LM giữ ID/tên hub, `lm_hub_inbounded_order_qty_eod`,
+`lm_hub_delivered_order_qty_eod`, `update_at_timestamp` và `fetched_at`; không xuất data_from_time,
+hai trung bình 7 ngày, hai chỉ số return và max_time.
+
+### Backlog D0 từ tiến độ giao theo hub
+
+Launcher có tác vụ riêng `backlog_d0`, mặc định mỗi 15 phút, ghi tab
+`LM Backlog D0`. API `operation__lm_delivery_progress__10m_v3` trả một object
+mỗi hub; không phải API all_fleets dùng cho danh sách tài xế Delivery Progress.
+
+```bat
+py -3.14 export_lm_hubs.py --apis backlog_d0
+```
+
+CSV `output/lm_backlog_d0_export.csv` và tab Sheets gồm ID/tên hub,
+`backlog_d0`, ba chỉ số:
+`lm_hub_fleet_received_in_system_order_qty_td`,
+`lm_hub_fleet_delivering_in_system_order_qty_eod`,
+`lm_hub_fleet_onhold_in_system_order_qty_eod`,
+thêm `lm_hub_fleet_delivered_order_qty_eod`, `lm_hub_total_driver_qty_eod`,
+và `fetched_at` ở cuối. Backlog D0 là tổng ba trường trên, không cộng delivered.
+Mẫu `1350 + 4203 + 34 = 5587`. Thiếu/null thành phần hoặc sai hub thì bỏ qua hub,
+không coi thiếu là 0. API tracking_list/search D0 cũ đã được bỏ khỏi luồng và mã.
+Tác vụ backlog theo tuổi đơn chỉ lấy API backlog, không gọi thêm API D0 nữa.
+Sheet ID có thể cấu hình `LM_HUB_BACKLOG_D0_SHEET_ID`/`BACKLOG_D0_SHEET_ID`,
+nếu không có sẽ theo cấu hình sheet backlog chung rồi sheet chung dự án.
+# Roster D0: API ca và danh sách nhân viên
+
+Tác vụ `roster` trong cookie launcher dùng chung cơ chế với `attendance_event_api_test.py`:
+POST `event_list_v2` với `event_type=2`, gọi riêng từng ngày với `event_date_from=event_date_to` là 00:00 hôm trước hoặc ngày báo cáo tại Việt Nam và station_id của HUB; GET `event_detail_staff_list` với event_id, station_id, page_no và count=24, lấy đủ các trang. API2 truyền station_id của HUB; hỗ trợ nhân viên chỉ có biz_staff_id, không có id/staff_id. Nhân viên được phân ca (is_pre_assigned) nhưng thiếu cả check-in và check-out không tính hiện diện.
+
+- `Roster D0`: một dòng/HUB/ngày; scheduled, present, FTE/BPO/OS, attendance %, male_count, female_count, unknown_gender_count, avg_work_hours và OT. Không xuất late_count.
+- `Roster Shifts D0`: một dòng/ca; Planned Total (`planned_people = scheduled_headcount`), actual_people, actual_fte/bpo/os, ba cột giới tính, avg_work_hours và OT. Không xuất planned_fte/bpo/os, shift_start, shift_end hay work_hours_people_count.
+- `actual_people` và `present_count` giữ actual từ API1. Tổng phân loại FTE+BPO+OS và chênh lệch với API1 được lưu trong CSV `_debug`; không điều chỉnh số API1 để ép bằng tổng phân loại.
+- FTE/BPO đếm nhân viên có clock_in_time > 0 hoặc Claim (thiếu check-in nhưng có check-out) trong API2. Không yêu cầu check-out để tính hiện diện, kể cả ca đã kết thúc vì nhân viên có thể tăng ca. Thiếu cả hai mốc mới là Không có mặt. Không lọc station_name hay origin_station_id của nhân viên. Inhouse-Full-time là FTE; Agency Full-time, Agency Full-time Skilled và Inhouse Full-time Skilled là BPO, kể cả tên có nhiều dấu cách. OS lấy tổng actual_headcount trong event_list_agency_list của API1, không đếm lại OS từ API2.
+- Khi agency_actual bằng actual của ca thì bỏ API2. Các ca còn lại luôn gọi lại API2, hoàn toàn không đọc hay ghi cache Attendance.
+- `avg_work_hours`: chỉ tính cho ca đã kết thúc theo giờ lịch ca, gồm cả ca qua đêm. Ca đang chạy hoặc thiếu giờ kết thúc để trống. Bảng tổng HUB chỉ lấy các ca đã kết thúc và tính trung bình có trọng số theo số nhân viên có giờ làm, không lấy trung bình của các trung bình ca. Giờ làm lấy clock-out trừ clock-in; nếu chưa clock-out thì lấy thời điểm fetch trừ clock-in và đánh dấu `work_hours_source=in_progress` trong chi tiết. Không trừ giờ nghỉ vì API không có mốc nghỉ. Claim thiếu check-in và giờ chấm công không hợp lệ để trống giờ làm/OT, không suy ra giờ vào từ lịch ca.
+- `ot_people`: số nhân viên/ca có giờ OT vượt 1 giờ; `ot_hours`: tổng giờ OT của những người đó. OT = giờ làm - 9 giờ; chỉ ghi khi OT > 1 giờ (làm quá 10 giờ), đúng 10 giờ không tính. Kiểm tra ngưỡng trên thời gian thực trước khi bỏ phần thập phân của ot_hours (2,9 giờ xuất 2 giờ). Tổng OT của ca/HUB cộng thời gian thực rồi bỏ phần thập phân; avg_work_hours giữ hai chữ số thập phân.
+- Số người có giờ làm chỉ dùng nội bộ để tính trung bình, không xuất cột work_hours_people_count. Một mã nhân viên chỉ tính một lần trong mỗi ca. Ca OS bỏ API2 không có giờ làm; các chỉ số giờ chỉ bao gồm chi tiết API2 đã lấy, không suy diễn giờ cho OS từ headcount. Nếu không có giờ để tính thì để trống, ca đã kết thúc hoàn toàn không có người thì 0. Hiện diện và OT giữ quy tắc đã chốt, không bị giới hạn chỉ ca kết thúc.
+- CSV `_staff` giữ gender và thêm gender_name: 1 = Nam, 2 = Nữ, 3 = Chưa rõ; mã thiếu/không nhận diện cũng là Chưa rõ. unknown_gender_count của bảng tổng/ca lấy actual API1 trừ male và female API1, để trống nếu thiếu hoặc mâu thuẫn nguồn.
+- Không tính hoặc xuất chỉ số late trong luồng Roster. Ca lỗi API2 giữ phần dữ liệu nguồn đã có và ghi lỗi trong debug; strict mode báo lỗi nếu chi tiết chưa đầy đủ.
+- API2 chỉ dùng event_detail_staff_list cũ. Nếu không lấy đủ chi tiết, ghi lỗi vào debug và không ghi đè Sheets bằng dữ liệu thiếu.
+- Khi actual API1 lớn hơn FTE+BPO+agency_actual, giữ FTE/BPO đã nhận diện từ API2 và bù theo thời lượng ca: dưới 8 giờ vào OS, từ 8 giờ vào FTE. classification_status=Bù FTE hoặc Bù OS; debug/review ghi fte_inferred_count, os_inferred_count và actual_headcount_gap trước khi bù để đối chiếu. CSV `_unresolved` lưu các ca được bù FTE/OS hoặc lỗi chưa có dữ liệu; không tạo tab Sheets mới. Chưa rõ ở gender_name chỉ là giới tính, không phải loại hợp đồng.
+
+CSV launcher nằm trong output/roster: roster_today_export.csv, roster_today_export_shifts.csv, roster_today_export_staff.csv, roster_today_export_debug.csv và roster_today_export_unresolved.csv. Hai CSV đầu tiếp tục được đẩy lên Roster D0 và Roster Shifts D0 theo cấu hình Sheets hiện có; staff/debug lưu cục bộ. Không tạo hoặc cập nhật Roster Mismatch D0 nữa; chênh lệch actual vẫn có trong debug cục bộ.
+
+Kiểm tra cục bộ, không cập nhật Google Sheets:
+
+```powershell
+py -3.14 export_lm_hubs.py --apis roster --no-google-sheet --roster-no-cache
+```
+
+Chạy tác vụ roster qua launcher:
+
+```powershell
+py -3.14 cookie_launcher.py --apis roster
+```
+
+Các tham số cache cũ vẫn được chấp nhận để lệnh cũ chạy được, nhưng cache đã bị bỏ hoàn toàn.
+
+Attendance lấy toàn bộ ca của ngày báo cáo và thêm ca hôm trước có giờ kết thúc sau 00:00 ngày báo cáo. Không lấy ca hôm trước đã kết thúc hoặc kết thúc đúng 00:00; ca thiếu giờ kết thúc không tự suy diễn. Mỗi event_id chỉ lấy một lần. event_date_iso là ngày báo cáo, shift_date_iso là ngày ca bắt đầu để phân biệt ca qua đêm. Tổng HUB gộp vào ngày báo cáo; giờ làm/OT của ca qua đêm dùng mốc chấm công thực tế, Avg chỉ có sau khi hết ca.
+
+Ca qua đêm hỗ trợ cả slot_end_time dạng giờ trong ngày (10:00 = 36000) và dạng cộng ngày (10:00 hôm sau = 122400). Không cộng thêm ngày lần nữa khi API đã trả số giây vượt 86400.
+
+File/tab Roster Shifts D0 bỏ các ca mà planned_people và actual_people đều bằng 0. Giữ ca có planned hoặc actual lớn hơn 0; dữ liệu thiếu không tự xem là 0.
+
+Attendance chỉ lấy department FLM (tên API FM/LM) hoặc SOC. Loại Tea Lady, Security, All và OLM; nếu thiếu tên nhưng event_department_id=44 thì xem là FM/LM. Phần actual thiếu sau FTE/BPO/agency_actual được bù theo thời lượng ca: dưới 8 giờ vào OS, từ 8 giờ vào FTE.
+
+Quy tắc phần bù Attendance: dựa trên thời lượng ca đã lên lịch (slot_start_time/slot_end_time), không dựa trên giờ chấm công. Ca dưới 8 giờ bù OS; ca từ 8 giờ trở lên bù FTE. Nếu thiếu thời lượng, giữ bù FTE theo cơ chế hiện tại. Debug/review tách fte_inferred_count và os_inferred_count. Quy tắc chỉ áp dụng phần actual thiếu, giữ nguyên FTE/BPO nhận diện và agency actual.
+
+Launcher chế độ Chạy lặp mặc định thêm một lượt chạy tất cả API lúc 23:30 giờ Việt Nam mỗi ngày, ngoài các chu kỳ từng tác vụ. Lượt này chạy tất cả API kể cả tác vụ không được chọn cho chu kỳ riêng; chờ tác vụ đang chạy hoàn tất, không chạy chồng và không chạy lại ngay nếu thất bại. Sau lượt tất cả, chu kỳ từng tác vụ tính lại từ lúc hoàn tất. Chế độ Chạy một lần/Chỉ kiểm tra cookie không áp dụng lịch này. Giữ launcher mở và bấm Bắt đầu. Đổi giờ trong ô Chạy tất cả mỗi ngày, hoặc dùng --daily-all-at HH:MM; nhập off để tắt. Khởi động sau giờ đã đặt sẽ chờ tới ngày kế tiếp.
