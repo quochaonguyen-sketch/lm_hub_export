@@ -21,7 +21,16 @@ class HubZoneExportTest(TestCase):
                 "zone_geo_info": geometry, "order_count_daily": 0}
         session = MagicMock()
         session.get.return_value.json.side_effect = [
-            {"retcode": 0, "data": {"current_station_id": 20}},
+            {"retcode": 0, "data": {"current_station_id": 4232}},
+            {"retcode": 0, "data": {"pageno": 0, "total": 3, "list": [
+                {"id": 213378, "station_id": 4232, "station_name": "52-HCM SDD-01 Hub",
+                 "division_version": 1, "start_effective_time": 1795664384},
+            ]}},
+            {"retcode": 0, "data": {"total": 3, "list": [
+                {"id": 213376, "station_id": 4232, "station_name": "52-HCM SDD-01 Hub",
+                 "division_version": 2, "start_effective_time": 1795664128},
+                {"id": 213380, "station_id": 93, "station_name": "Other hub", "division_version": 3},
+            ]}},
             {"retcode": 0, "data": {"total": 0, "list": [
                 dict(zone, top_driver_list=[{"id": 1}]),
                 dict(zone, top_rider_list=[], top_driver_list=[{"id": 2}]),
@@ -30,25 +39,27 @@ class HubZoneExportTest(TestCase):
 
         with TemporaryDirectory() as folder:
             root = Path(folder)
-            hubs = root / "hubs.csv"
-            hubs.write_text("station_id,station_name\n10,Hub Một\n20,Hub Hai\n", encoding="utf-8")
             with patch.object(exporter, "build_session", return_value=(session, {"app": "FMS Portal"}, None)):
-                result = exporter.main(["--hubs", str(hubs), "--station-zone-id", "213376",
-                                        "--out-dir", str(root)])
+                result = exporter.main(["--hubs", str(root / "unused.csv"), "--out-dir", str(root)])
             self.assertEqual(result, 0)
             with (root / "hub_zones.csv").open(encoding="utf-8-sig", newline="") as file:
                 reader = csv.DictReader(file)
                 self.assertEqual(tuple(reader.fieldnames), exporter.COLUMNS)
                 rows = list(reader)
 
-        station_call, zone_call = session.get.call_args_list
+        station_call, first_page, second_page, zone_call = session.get.call_args_list
         self.assertEqual(station_call.args, (exporter.STATION_LIST_URL,))
+        params = {"count": 24, "is_need_all_version": "true", "station_zone_status": 0}
+        self.assertEqual(first_page.args, (exporter.STATION_ZONE_LIST_URL,))
+        self.assertEqual(first_page.kwargs["params"], params)
+        self.assertEqual(second_page.args, (exporter.STATION_ZONE_LIST_URL,))
+        self.assertEqual(second_page.kwargs["params"], dict(params, pageno=1))
         self.assertEqual(zone_call.args, (exporter.ZONE_URL,))
         self.assertEqual(zone_call.kwargs["params"], {
             "station_zone_id": 213376, "zone_status": 0, "layer_id": 1,
         })
         self.assertEqual([(row["id"], row["Tên hub"]) for row in rows],
-                         [("20", "Hub Hai"), ("20", "Hub Hai")])
+                         [("4232", "52-HCM SDD-01 Hub")] * 2)
         self.assertEqual(rows[0]["zone_id"], "Z2.02.AK.01")
         self.assertEqual(rows[0]["zone_name"], "Zone 1")
         self.assertEqual(json.loads(rows[0]["zone_geo_info"]), geometry)
@@ -69,3 +80,16 @@ class HubZoneExportTest(TestCase):
             self.assertFalse(path.exists())
         self.assertEqual(session.get.call_count, 1)
         self.assertEqual(session.get.call_args.args, (exporter.ZONE_URL,))
+
+    def test_station_zone_of_another_hub_is_not_used(self):
+        session = MagicMock()
+        session.get.return_value.json.return_value = {"retcode": 0, "data": {
+            "total": 1, "list": [{"id": 213376, "station_id": 4232}],
+        }}
+        with TemporaryDirectory() as folder, patch.object(
+            exporter, "build_session", return_value=(session, {}, None),
+        ):
+            self.assertEqual(exporter.main(["--hub-id", "302", "--out-dir", folder]), 1)
+            self.assertFalse((Path(folder) / "hub_zones.csv").exists())
+        self.assertEqual(session.get.call_count, 1)
+        self.assertEqual(session.get.call_args.args, (exporter.STATION_ZONE_LIST_URL,))

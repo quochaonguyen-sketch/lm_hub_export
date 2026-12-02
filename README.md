@@ -67,12 +67,15 @@ Mac dinh: `--hubs data\hubs.csv`, `--out-dir output` (API thuong ghi vao `output
 Chạy `export_hub_zones.bat` riêng. Script đọc chung `cookies/cookies.json`
 với cookie launcher, hỗ trợ `LM_HUB_COOKIE_FILE` và `--cookie-file`.
 
-Chạy `export_hub_zones.bat --station-zone-id 213376` khi hub tương ứng đang
-được chọn trên SPX. Lấy `station_zone_id` từ URL API zone của hub đó.
-Có thể truyền thêm `--hub-id HUB_ID` khi gọi từ một tác vụ đã biết mã hub.
+Chạy `export_hub_zones.bat` để lấy zone của hub đang chọn trên SPX.
+Script tìm hub trong API danh sách station zone và lấy `id` của bản có
+`division_version` cao nhất làm `station_zone_id` để gọi API chi tiết.
+Có thể truyền `--hub-id HUB_ID` để chọn hub hoặc `--station-zone-id ZONE_ID`
+để chỉ định mã station zone.
 
 Cột `id` trong kết quả là `station_id` của hub đang chạy. Cột `Tên hub` lấy
-từ `data/hubs.csv` hoặc danh sách truyền qua `--hubs`. CSV nằm ở
+từ API danh sách station zone, với `data/hubs.csv` làm danh sách dự phòng.
+CSV nằm ở
 `output/hub_zones/<timestamp>/hub_zones.csv`, gồm `id`, `Tên hub`, `zone_id`,
 `zone_name`, `zone_geo_info`, `order_count_daily`, `top_rider_list`.
 Hai cột chứa cấu trúc JSON được lưu dưới dạng JSON trong ô CSV.
