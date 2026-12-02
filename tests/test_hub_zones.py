@@ -14,17 +14,16 @@ class HubZoneExportTest(TestCase):
     def setUp(self):
         self.enterContext(redirect_stdout(io.StringIO()))
 
-    def test_exports_per_hub_metadata_and_zone_payload(self):
+    def test_exports_current_hub_metadata_and_zone_payload_without_mapping(self):
         geometry = {"type": "Polygon", "coordinates": [[[106.72, 10.78]]]}
         zone = {"id": 27813859, "station_id": 0, "station_name": "",
                 "zone_id": "Z2.02.AK.01", "zone_name": "Zone 1",
                 "zone_geo_info": geometry, "order_count_daily": 0}
         session = MagicMock()
         session.get.return_value.json.side_effect = [
+            {"retcode": 0, "data": {"current_station_id": 20}},
             {"retcode": 0, "data": {"total": 0, "list": [
                 dict(zone, top_driver_list=[{"id": 1}]),
-            ]}},
-            {"retcode": 0, "data": {"list": [
                 dict(zone, top_rider_list=[], top_driver_list=[{"id": 2}]),
             ]}},
         ]
@@ -33,10 +32,8 @@ class HubZoneExportTest(TestCase):
             root = Path(folder)
             hubs = root / "hubs.csv"
             hubs.write_text("station_id,station_name\n10,Hub Một\n20,Hub Hai\n", encoding="utf-8")
-            zone_map = root / "mapping.csv"
-            zone_map.write_text("station_id,station_zone_id\n10,213376\n20,213377\n", encoding="utf-8")
             with patch.object(exporter, "build_session", return_value=(session, {"app": "FMS Portal"}, None)):
-                result = exporter.main(["--hubs", str(hubs), "--zone-map", str(zone_map),
+                result = exporter.main(["--hubs", str(hubs), "--station-zone-id", "213376",
                                         "--out-dir", str(root)])
             self.assertEqual(result, 0)
             with (root / "hub_zones.csv").open(encoding="utf-8-sig", newline="") as file:
@@ -44,12 +41,14 @@ class HubZoneExportTest(TestCase):
                 self.assertEqual(tuple(reader.fieldnames), exporter.COLUMNS)
                 rows = list(reader)
 
-        self.assertEqual([call.kwargs["params"] for call in session.get.call_args_list], [
-            {"station_zone_id": 213376, "zone_status": 0, "layer_id": 1},
-            {"station_zone_id": 213377, "zone_status": 0, "layer_id": 1},
-        ])
+        station_call, zone_call = session.get.call_args_list
+        self.assertEqual(station_call.args, (exporter.STATION_LIST_URL,))
+        self.assertEqual(zone_call.args, (exporter.ZONE_URL,))
+        self.assertEqual(zone_call.kwargs["params"], {
+            "station_zone_id": 213376, "zone_status": 0, "layer_id": 1,
+        })
         self.assertEqual([(row["id"], row["Tên hub"]) for row in rows],
-                         [("10", "Hub Một"), ("20", "Hub Hai")])
+                         [("20", "Hub Hai"), ("20", "Hub Hai")])
         self.assertEqual(rows[0]["zone_id"], "Z2.02.AK.01")
         self.assertEqual(rows[0]["zone_name"], "Zone 1")
         self.assertEqual(json.loads(rows[0]["zone_geo_info"]), geometry)
@@ -68,3 +67,5 @@ class HubZoneExportTest(TestCase):
                                     "--out-dir", folder])
             self.assertEqual(result, 1)
             self.assertFalse(path.exists())
+        self.assertEqual(session.get.call_count, 1)
+        self.assertEqual(session.get.call_args.args, (exporter.ZONE_URL,))
