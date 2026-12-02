@@ -62,6 +62,24 @@ py -3.14 export_lm_hubs.py --apis order_volume,backlog --out-suffix _full
 
 Mac dinh: `--hubs data\hubs.csv`, `--out-dir output` (API thuong ghi vao `output\`; roster ghi vao `output\roster\` neu khong truyen `--out-dir`).
 
+## Xuất zone theo hub
+
+Chạy `export_hub_zones.bat` riêng. Script đọc chung `cookies/cookies.json`
+với cookie launcher, hỗ trợ `LM_HUB_COOKIE_FILE` và `--cookie-file`.
+
+- Chạy một hub bằng `export_hub_zones.bat --hub-id HUB_ID --station-zone-id 213376`.
+  Thay `HUB_ID` bằng mã hub tương ứng với `213376` trước khi chạy.
+- Để chạy nhiều hub, tạo `data/hub_zones.csv` với hai cột `station_id,station_zone_id`
+  và một dòng cho mỗi hub cần lấy. Sau đó chạy `export_hub_zones.bat`.
+  Dùng `--zone-map` nếu bảng ghép nằm ở đường dẫn khác.
+
+Lấy `station_zone_id` từ URL API khi mở zone của từng hub trên SPX.
+Cột `id` trong kết quả là `station_id` của hub đang chạy, còn `Tên hub` lấy
+từ `data/hubs.csv` hoặc danh sách truyền qua `--hubs`. CSV nằm ở
+`output/hub_zones/<timestamp>/hub_zones.csv`, gồm `id`, `Tên hub`, `zone_id`,
+`zone_name`, `zone_geo_info`, `order_count_daily`, `top_rider_list`.
+Hai cột chứa cấu trúc JSON được lưu dưới dạng JSON trong ô CSV.
+
 ## Parallel API execution
 
 Khi `--apis` co nhieu API, cac API chay dong thoi. `--workers` van la so worker cho tung API (va tung worker xu ly cac hub); vi vay toi da co the la `so_API * workers` request workers. Moi API van ghi dung file output rieng, dung cookie hien tai va giu nguyen column allowlists.
