@@ -47,6 +47,12 @@ class Session:
                            male_actual_headcount=1, female_actual_headcount=0,
                            event_list_agency_list=[dict(agency_id=40, agency_name="GRG", actual_headcount=1)])]
             return Response(dict(retcode=0, data=dict(event_list=events)))
+        if url == engine.ALL_STAFF_URL:
+            event_id = kwargs["params"]["event_id"]
+            assert method == "GET" and event_id in ("event-a", "event-os")
+            assert kwargs["params"] == {"event_id": event_id, "page_no": 1, "count": 24}
+            rows = [dict(biz_staff_id="present", staff_name="Actual staff", clock_in_time=1791432000)]
+            return Response(dict(retcode=0, data=dict(total=1, event_staff_list=rows)))
         assert url.endswith("/event_detail_staff_list") and url == engine.STAFF_URL and method == "GET"
         assert kwargs["params"]["event_id"] == "event-a"  # agency-only event must skip API2
         assert kwargs["params"] == {"event_id": "event-a", "page_no": 1, "count": 24, "station_id": 4232}
@@ -90,7 +96,7 @@ def test_launcher_uses_event_engine_and_correct_report_headers(monkeypatch, fold
         return exporter.main(cmd[3:] + extra)
     monkeypatch.setattr(launcher, "run_export_command", run)
     assert launcher.run_export(launcher.build_parser().parse_args(["--apis", "roster"])) == 0
-    assert len(session.calls) == 3
+    assert len(session.calls) == 5
     assert pushes == (["roster", "Roster Shifts D0"] if push_sheets else [])
     def read(name):
         with (folder / name).open(encoding="utf-8-sig", newline="") as handle:
@@ -113,6 +119,13 @@ def test_launcher_uses_event_engine_and_correct_report_headers(monkeypatch, fold
     assert next(r for r in staff if r["biz_staff_id"] == "a")["station_name"] == "Other hub"
     columns, debug = read("roster_today_export_debug.csv")
     assert "actual_headcount_gap" in columns and debug[0]["actual_headcount_gap"] == "0"
+    assert [(row["actual_detail_headcount"], row["actual_detail_gap"]) for row in debug] == [
+        ("1", "-3"), ("1", "0"),
+    ]
+    _, actual_staff = read("roster_today_export_actual_staff.csv")
+    assert [(row["event_id"], row["staff_name"], row["counted_in_actual"]) for row in actual_staff] == [
+        ("event-a", "Actual staff", "1"), ("event-os", "Actual staff", "1"),
+    ]
     assert "late_in" not in columns
     assert not (folder / "roster_today_export_mismatch.csv").exists()
 

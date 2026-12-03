@@ -11,6 +11,36 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import attendance_event_api_test as app
 
 
+def test_actual_check_uses_all_staff_pages_only_on_headcount_mismatch(monkeypatch):
+    calls = []
+    pages = [
+        [{"biz_staff_id": "checked-in", "clock_in_time": 1},
+         {"biz_staff_id": "absent", "is_pre_assigned": True}],
+        [{"biz_staff_id": "claim", "clock_out_time": 1}],
+    ]
+
+    def request(_, __, url, params, **kwargs):
+        calls.append((url, params))
+        return {"data": {"total": 3, "event_staff_list": pages[params["page_no"] - 1]}}
+
+    monkeypatch.setattr(app, "request_json", request)
+    args = app.parser().parse_args(["--page-size", "2"])
+    shift = dict(event(), planned_headcount=3, actual_headcount=3)
+    assert app.check_actual_headcount(None, {}, shift, args) == ({}, [])
+    assert calls == []
+    shift["planned_headcount"] = 0
+    summary, staff_rows = app.check_actual_headcount(None, {}, shift, args)
+    assert summary == {
+        "actual_detail_headcount": 2, "actual_detail_gap": -1,
+    }
+    assert [(row["biz_staff_id"], row["counted_in_actual"]) for row in staff_rows] == [
+        ("checked-in", 1), ("absent", 0), ("claim", 1),
+    ]
+    assert calls == [
+        (app.ALL_STAFF_URL, {"page_no": page, "count": 2, "event_id": shift["event_id"]})
+        for page in (1, 2)
+    ]
+
 @pytest.fixture
 def tmp_path():
     # Python 3.14's private temp-directory ACL conflicts with this Windows sandbox.

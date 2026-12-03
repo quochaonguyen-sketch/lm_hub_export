@@ -3381,6 +3381,7 @@ def _fetch_roster_event_hub(sess, headers, station_id, station_name_hint, fetche
             hub["fetched_at"] = fetched_at
             hub["_shift_rows"] = data["summaries"]
             hub["_staff_rows"] = data["details"]
+            hub["_actual_staff_rows"] = [row for item in data["raw"] for row in item["actual_staff"]]
             hub["_debug_rows"] = data["summaries"]
             hub["_review_rows"] = attendance_events.review_rows(data["summaries"], data["details"])
         result.update(ok=True, http=200, retcode=0, rows=hub_rows,
@@ -4041,12 +4042,15 @@ def run_api(api_key, hubs, workers, out_path):
             print("Roster review file is open; saved a new copy instead.", flush=True)
         print("Roster unresolved: rows=%d | file=%s" % (len(review), review_path), flush=True)
         for kind, key, columns in (("staff", "_staff_rows", attendance_events.STAFF_COLUMNS),
+                                   ("actual_staff", "_actual_staff_rows", attendance_events.ACTUAL_STAFF_COLUMNS),
                                    ("debug", "_debug_rows", attendance_events.DEBUG_COLUMNS)):
             side_results = [dict(item, rows=[detail for row in item.get("rows") or []
                                              for detail in row.get(key) or []]) for item in ok_items]
             metrics = tuple(k for k in columns if k not in ("station_id", "station_name", "fetched_at"))
             side_path = out_path.with_name(out_path.stem + "_" + kind + out_path.suffix)
-            write_csv(side_path, side_results, allowed_metrics=metrics)
+            _, side_n = write_csv(side_path, side_results, allowed_metrics=metrics)
+            if kind == "actual_staff":
+                print(f"Roster actual staff: rows={side_n} | file={side_path}", flush=True)
         partial_count = sum(bool(item.get("partial")) for item in ok_items)
         if partial_count:
             print("Roster: %s hub(s) have incomplete API2 detail; see debug CSV" % partial_count, flush=True)

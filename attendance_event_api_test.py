@@ -24,11 +24,14 @@ ROOT = Path(__file__).resolve().parent
 TZ = timezone(timedelta(hours=7))
 EVENT_URL = "https://spx.shopee.vn/api/wfm/admin/roster_planning/event/event_list_v2"
 STAFF_URL = "https://spx.shopee.vn/api/wfm/admin/roster_planning/event/event_detail_staff_list"
+ALL_STAFF_URL = "https://spx.shopee.vn/api/wfm/admin/roster_planning/event/event_detail_all_staff_list"
+ACTUAL_CHECK_COLUMNS = ("actual_detail_headcount", "actual_detail_gap", "actual_detail_error")
 DEBUG_COLUMNS = ("date", "station_id", "station_name", "event_id", "department", "shift_date_iso", "shift", "ended",
     "scheduled_headcount", "planned_headcount", "actual_headcount", "male_actual_headcount",
     "female_actual_headcount", "agency_actual", "classified_actual_headcount", "actual_headcount_gap",
     "detail_source", "staff_rows", "clocked_in", "claim_count", "missing_checkout_count",
-    "avg_work_hours", "ot_people", "ot_hours", "classification_status", "fte_inferred_count", "os_inferred_count", "api2_primary_error", "labor_error", "error")
+    "avg_work_hours", "ot_people", "ot_hours", "classification_status", "fte_inferred_count", "os_inferred_count", "api2_primary_error", "labor_error", "error",
+    *ACTUAL_CHECK_COLUMNS)
 SHIFT_COLUMNS = ("station_id", "station_name", "event_date_iso", "shift_date_iso", "shift",
     "planned_people", "actual_people", "actual_fte", "actual_bpo", "actual_os", "male_count", "female_count", "unknown_gender_count",
     "avg_work_hours", "ot_people", "ot_hours", "classification_status", "fetched_at")
@@ -40,6 +43,9 @@ STAFF_COLUMNS = ("event_date", "event_station_id", "event_id", "slot_code", "det
     "clock_in_time", "clock_out_time", "clock_in_vn", "clock_out_vn", "clock_in_status_name", "clock_out_status_name",
     "attendance_status", "labor_type", "counted_in_labor", "exclusion_reason",
     "work_hours", "ot_hours", "work_hours_source", "work_hours_error")
+ACTUAL_STAFF_COLUMNS = ("event_date", "event_station_id", "event_id", "slot_code",
+    "biz_staff_id", "staff_id", "id", "staff_name", "agency_name", "contract_type_name",
+    "clock_in_vn", "clock_out_vn", "attendance_status", "counted_in_actual")
 REVIEW_COLUMNS = ("station_id", "station_name", "event_date_iso", "event_id", "shift_date_iso", "shift", "actual_people",
     "actual_fte", "actual_bpo", "actual_os", "classified_actual_headcount", "actual_headcount_gap",
     "classification_status", "fte_inferred_count", "os_inferred_count", "detail_source", "api2_primary_error",
@@ -253,7 +259,8 @@ def fetch_staff_pages(session, headers, event, args, url):
     rows, seen, expected = [], set(), None
     for page in range(1, args.max_pages + 1):
         params = dict(page_no=page, count=args.page_size, event_id=event["event_id"])
-        params["station_id"] = event["station_id"]
+        if url == STAFF_URL:
+            params["station_id"] = event["station_id"]
         body = request_json(session, headers, url, params,
                             timeout=args.timeout, attempts=args.attempts)
         data = body.get("data")
@@ -291,6 +298,35 @@ def fetch_staff_pages(session, headers, event, args, url):
         if not added:
             raise ApiError("API2 repeated a page; not cached")
     raise ApiError(f"API2 exceeded {args.max_pages} pages; not cached")
+
+
+def check_actual_headcount(session, headers, event, args):
+    planned = integer(event.get("planned_headcount"))
+    if planned is None:
+        planned = integer(event.get("scheduled_headcount"))
+    actual = integer(event.get("actual_headcount"))
+    if planned is None or actual is None or planned == actual:
+        return {}, []
+    try:
+        staff = fetch_staff_pages(session, headers, event, args, ALL_STAFF_URL)
+        present = set()
+        details = []
+        for row in staff:
+            status = attendance_status(row)
+            staff_id = row.get("biz_staff_id") or row.get("staff_id") or row.get("id")
+            if status != "Không có mặt" and (not staff_id or str(staff_id) == "0"):
+                raise ApiError("Missing staff ID in actual attendance detail")
+            counted = status != "Không có mặt" and str(staff_id) not in present
+            if counted:
+                present.add(str(staff_id))
+            details.append(dict({key: row.get(key, "") for key in ACTUAL_STAFF_COLUMNS},
+                event_date=local_stamp(event.get("event_date"))[:10], event_station_id=event["station_id"],
+                event_id=event["event_id"], slot_code=event.get("slot_code", ""),
+                clock_in_vn=local_stamp(row.get("clock_in_time")), clock_out_vn=local_stamp(row.get("clock_out_time")),
+                attendance_status=status, counted_in_actual=int(counted)))
+        return dict(actual_detail_headcount=len(present), actual_detail_gap=len(present) - actual), details
+    except (ApiError, OSError, requests.RequestException) as exc:
+        return dict(actual_detail_error=str(exc)), []
 
 
 def detail_rows(session, headers, event, args, now=None):
@@ -556,6 +592,8 @@ def save_results(args, prefix, summaries, details, raw, statuses=None):
     write_csv(args.out_dir / f"{prefix}_unresolved.csv", review_rows(summaries, details), REVIEW_COLUMNS)
     staff_columns = list(dict.fromkeys(list(STAFF_COLUMNS) + [key for row in details for key in row]))
     write_csv(args.out_dir / f"{prefix}_staff.csv", details, staff_columns)
+    write_csv(args.out_dir / f"{prefix}_actual_staff.csv",
+              (row for item in raw for row in item.get("actual_staff", [])), ACTUAL_STAFF_COLUMNS)
     (args.out_dir / f"{prefix}_results.json").write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -573,12 +611,14 @@ def collect_hub_attendance(session, headers, station_id, args):
             failed += 1
         report_now = int(time.time())
         summary = summarize_event(event, rows, mode, args.date, error, now=report_now)
+        actual_check, actual_staff = check_actual_headcount(session, headers, event, args)
+        summary.update(actual_check)
         summary["api2_primary_error"] = getattr(args, "_detail_primary_error", "")
         if summary["labor_error"] and not error and (summary["actual_fte"] is None or summary["actual_bpo"] is None):
             failed += 1
         summaries.append(summary)
         raw.append(dict(event=event, report_date=str(args.date), detail_source=mode, staff=rows, error=error,
-                        api2_primary_error=summary["api2_primary_error"]))
+                        api2_primary_error=summary["api2_primary_error"], actual_staff=actual_staff, **actual_check))
         for row in annotate_staff(event, rows, report_now):
             details.append(dict(row, event_id=event["event_id"], event_date=summary["shift_date_iso"],
                 event_station_id=station_id, slot_code=event.get("slot_code", ""), detail_source=mode,
@@ -656,6 +696,7 @@ def reformat_saved(args):
             report_day = date.fromisoformat(item["report_date"]) if item.get("report_date") else datetime.fromtimestamp(event["event_date"], TZ).date()
             summaries.append(summarize_event(event, rows, item["detail_source"], report_day, item.get("error", ""), stamp))
             summaries[-1]["api2_primary_error"] = item.get("api2_primary_error", "")
+            summaries[-1].update({key: item[key] for key in ACTUAL_CHECK_COLUMNS if key in item})
             for row in annotate_staff(event, rows, stamp):
                 details.append(dict(row, event_id=event["event_id"], event_date=str(datetime.fromtimestamp(event["event_date"], TZ).date()),
                     event_station_id=event["station_id"], slot_code=event.get("slot_code", ""),
