@@ -4529,6 +4529,20 @@ def main(argv=None):
 
     print("=============================================", flush=True)
 
+    supabase_failed = False
+    supabase_url = (os.environ.get("D0_SUPABASE_URL") or "").strip()
+    supabase_key = (os.environ.get("D0_SUPABASE_SECRET_KEY") or "").strip()
+    if "roster" in api_results and (supabase_url or supabase_key):
+        from roster_actual_staff_supabase import push_actual_staff
+
+        roster_path = Path(out_paths["roster"])
+        actual_staff_path = roster_path.with_name(roster_path.stem + "_actual_staff" + roster_path.suffix)
+        try:
+            uploaded = push_actual_staff(actual_staff_path, supabase_url, supabase_key)
+            print(f"Supabase roster_actual_staff: {uploaded} rows upserted.", flush=True)
+        except (OSError, ValueError) as exc:
+            supabase_failed = True
+            print(f"Supabase roster_actual_staff failed (local CSV kept): {exc}", flush=True)
 
 
     # After all API CSVs exist: overwrite named Google Sheet tabs sequentially.
@@ -4599,6 +4613,8 @@ def main(argv=None):
                     flush=True,
                 )
 
+    if supabase_failed:
+        return 1
     if args.strict:
 
         return 1 if total_fail else 0
