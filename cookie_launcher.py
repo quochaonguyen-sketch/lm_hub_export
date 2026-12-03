@@ -45,6 +45,7 @@ LOG_FILE = ROOT / "output" / "cookie_launcher.log"
 LOCK_FILE = ROOT / "output" / "cookie_launcher.lock"
 EXPORT_SCRIPT = ROOT / "export_lm_hubs.py"
 FM_EXPORT_SCRIPT = ROOT / "export_fm_hubs.py"
+ZONES_EXPORT_SCRIPT = ROOT / "export_hub_zones.py"
 LOG_MAX_BYTES = 20 * 1024 * 1024
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 LOG_LISTENER = None
@@ -462,6 +463,8 @@ def run_export(args) -> int:
         commands.append([sys.executable, "-u", str(FM_EXPORT_SCRIPT),
                          "--google-sheet-id", resolve_sheet_id(tab_title="FM Order Volume D0"),
                          "--google-sheet-tab", "FM Order Volume D0"])
+    if getattr(args, "export_hub_zones", False):
+        commands.append([sys.executable, "-u", str(ZONES_EXPORT_SCRIPT), "--all-hubs"])
     result = 0
     for cmd in commands:
         pause(0, args)
@@ -581,6 +584,7 @@ def build_parser():
     ap.add_argument("--wait-login-sec", type=int, default=600, help="Doi login SPX toi da N giay (mac dinh 600)")
     ap.add_argument("--port", type=int, default=cci.DEFAULT_PORT, help="CDP port Chrome SPX rieng (9222)")
     ap.add_argument("--no-export", action="store_true", help="Chi kiem tra/refresh cookie, khong chay export")
+    ap.add_argument("--export-hub-zones", action="store_true", help="Xuất zone của tất cả hub cùng lượt export")
     ap.add_argument("--once", action="store_true", help="Chay 1 lan roi thoat (test)")
     ap.add_argument("--show-export-output", action="store_true", help="In log export ra man hinh (mac dinh chi ghi file)")
     ap.add_argument("--apis", type=parse_apis, default="all", help="API cần chạy, cách nhau bằng dấu phẩy; mặc định all")

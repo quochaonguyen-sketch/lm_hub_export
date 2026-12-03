@@ -69,6 +69,7 @@ class LauncherWindow:
         self.mode = tk.StringVar(value="once" if defaults.once else "repeat")
         self.immediate = tk.BooleanVar(value=not defaults.start_delayed)
         self.no_export = tk.BooleanVar(value=defaults.no_export)
+        self.export_hub_zones = tk.BooleanVar(value=getattr(defaults, "export_hub_zones", False))
         self.apis = {key: tk.BooleanVar(value=key in cl.parse_apis(defaults.apis).split(","))
                      for key in cl.API_OPTIONS}
         self.api_intervals = {key: tk.StringVar(value=f"{minutes:g}")
@@ -225,6 +226,7 @@ class LauncherWindow:
             self.controls.append(entry)
             ttk.Label(task_rows, textvariable=self.api_next[key], font=("Consolas", 10)).grid(row=row, column=2)
         self.check(api_panel, "Chỉ kiểm tra / làm mới cookie", self.no_export).pack(anchor="w", pady=(8, 0))
+        self.check(api_panel, "Xuất zone của tất cả hub", self.export_hub_zones).pack(anchor="w", pady=(4, 0))
         ttk.Label(api_panel, textvariable=self.selection_text, style="Muted.TLabel").pack(anchor="w", pady=(5, 0))
 
         actions = tk.Frame(outer, bg=BG)
@@ -296,6 +298,7 @@ class LauncherWindow:
         args.api_intervals = intervals
         args.daily_all_at = daily_all_at
         args.no_export = self.no_export.get()
+        args.export_hub_zones = self.export_hub_zones.get()
         args.once = self.mode.get() == "once"
         args.start_delayed = not self.immediate.get()
         self.stop_event.clear()

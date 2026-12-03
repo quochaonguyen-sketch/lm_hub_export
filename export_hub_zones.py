@@ -41,6 +41,29 @@ def current_hub_id(session, headers):
     return int(station_id)
 
 
+def all_station_ids(session, headers):
+    params = {"count": 100, "status_list": 0}
+    ids = []
+    page_number = 0
+    while True:
+        page_params = dict(params, pageno=page_number)
+        data = get_api_data(session, headers, STATION_LIST_URL, page_params)
+        rows = data.get("list") or data.get("station_list") or []
+        if not isinstance(rows, list):
+            raise ValueError("Danh sách hub trong station_list không hợp lệ.")
+        for row in rows:
+            value = row.get("station_id", row.get("id")) if isinstance(row, dict) else None
+            if str(value).isdecimal() and int(value) > 0:
+                ids.append(int(value))
+        total = data.get("total")
+        if not rows or (str(total).isdecimal() and len(set(ids)) >= int(total)):
+            break
+        page_number += 1
+    if not ids:
+        raise ValueError("Không lấy được danh sách hub từ station_list.")
+    return sorted(set(ids))
+
+
 def find_station_zone(session, headers, hub_id):
     params = {"count": 24, "is_need_all_version": "true", "station_zone_status": 0}
     station_zones = {}
@@ -96,32 +119,40 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hubs", type=Path, default=DEFAULT_HUBS, help="Danh sách dự phòng để tra tên hub.")
     parser.add_argument("--hub-id", type=int, help="Mặc định dùng hub đang chọn trên SPX.")
+    parser.add_argument("--all-hubs", action="store_true", help="Xuất zone cho tất cả hub trong danh sách SPX.")
     parser.add_argument("--station-zone-id", type=int, help="Chỉ định mã zone thay cho tự tra trên SPX.")
     parser.add_argument("--cookie-file")
     parser.add_argument("--out-dir", type=Path)
     args = parser.parse_args(argv)
     if any(value is not None and value < 1 for value in (args.hub_id, args.station_zone_id)):
         parser.error("--hub-id và --station-zone-id phải lớn hơn 0.")
+    if args.all_hubs and (args.hub_id is not None or args.station_zone_id is not None):
+        parser.error("--all-hubs không dùng chung với --hub-id hoặc --station-zone-id.")
 
     try:
         session, headers, _ = build_session(args.cookie_file)
         with session:
-            hub_id = args.hub_id or current_hub_id(session, headers)
-            station_zone_id = args.station_zone_id
-            hub_name = ""
-            if station_zone_id is None:
-                station_zone = find_station_zone(session, headers, hub_id)
-                station_zone_id = int(station_zone["id"])
-                hub_name = str(station_zone.get("station_name") or "").strip()
-            if not hub_name:
-                hubs = {hub["station_id"]: hub["station_name"] for hub in load_hubs(args.hubs)}
-                hub_name = hubs.get(hub_id)
-            if not hub_name:
-                raise ValueError(f"Không tìm thấy tên hub {hub_id} trong {args.hubs}.")
-            try:
-                rows = fetch_zones(session, headers, hub_id, hub_name, station_zone_id)
-            except (requests.RequestException, ValueError) as exc:
-                raise ValueError(f"Hub {hub_id} (station_zone_id={station_zone_id}): {exc}") from exc
+            hubs = {hub["station_id"]: hub["station_name"] for hub in load_hubs(args.hubs)}
+            hub_ids = all_station_ids(session, headers) if args.all_hubs else [args.hub_id or current_hub_id(session, headers)]
+            rows = []
+            errors = []
+            for hub_id in hub_ids:
+                try:
+                    station_zone_id = args.station_zone_id
+                    hub_name = hubs.get(hub_id, "")
+                    if station_zone_id is None:
+                        station_zone = find_station_zone(session, headers, hub_id)
+                        station_zone_id = int(station_zone["id"])
+                        hub_name = str(station_zone.get("station_name") or hub_name).strip()
+                    if not hub_name:
+                        raise ValueError(f"Không tìm thấy tên hub {hub_id} trong {args.hubs}.")
+                    hub_rows = fetch_zones(session, headers, hub_id, hub_name, station_zone_id)
+                except (requests.RequestException, ValueError) as exc:
+                    errors.append(f"Hub {hub_id}: {exc}")
+                    print(f"Hub {hub_id}: lỗi: {exc}", flush=True)
+                    continue
+                rows.extend(hub_rows)
+                print(f"{hub_id} {hub_name}: {len(hub_rows)} zone", flush=True)
 
         out_dir = args.out_dir
         if out_dir is None:
@@ -139,7 +170,10 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print(exc)
         return 1
-    print(f"Hub {hub_id} {hub_name}: đã lưu {len(rows)} zone vào {path}")
+    print(f"Đã lưu {len(rows)} zone vào {path}")
+    if 'errors' in locals() and errors:
+        print(f"Có lỗi ở {len(errors)} hub.")
+        return 1
     return 0
 
 
